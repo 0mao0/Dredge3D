@@ -1,0 +1,57 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>Dredge3D · Engine Demo</title>
+    <link rel="icon" href="data:," />
+    <link rel="stylesheet" href="/cesium/Widgets/widgets.css" />
+    <style>
+      html, body { margin: 0; height: 100%; overflow: hidden; background: #06131c; }
+      #app { position: absolute; inset: 0; }
+      #error { position: absolute; left: 18px; bottom: 60px; z-index: 9; max-width: 70vw; color: #ffd9d9; background: rgba(70, 10, 10, .85); padding: 10px 14px; border-radius: 8px; font: 13px/1.5 Consolas, monospace; white-space: pre-wrap; display: none; }
+      /* 左视角卡与右视角条同处一条 flex 底栏：垂直中线天然对齐。 */
+      /* z-index 7：压在右栏 #panel（z 6）之上，否则底栏右侧按钮被面板盒子挡掉点击。 */
+      #bottombar { position: absolute; left: 0; right: 0; bottom: 16px; z-index: 7; display: flex; align-items: center; justify-content: space-between; gap: 12px; padding: 0 14px; pointer-events: none; }
+      #cam { display: flex; align-items: center; gap: 10px; color: rgba(234, 246, 255, 0.85); font: 12px/1.6 Consolas, "Microsoft YaHei", monospace; background: rgba(5, 18, 28, 0.32); border: 1px solid rgba(160, 210, 235, 0.25); border-radius: 8px; padding: 6px 12px; backdrop-filter: blur(4px); pointer-events: auto; }
+      #cam b { font-size: 13px; letter-spacing: .5px; font-family: "Microsoft YaHei", system-ui, sans-serif; }
+      #cam button { background: rgba(120, 200, 235, .16); color: #dff3ff; border: 1px solid rgba(160, 210, 235, .35); border-radius: 5px; padding: 2px 8px; cursor: pointer; font: inherit; }
+      #cam button:hover { background: rgba(120, 200, 235, .3); }
+      #cam .val { white-space: nowrap; }
+      #views { display: flex; gap: 8px; pointer-events: auto; }
+      #views button { background: rgba(5, 18, 28, .55); color: #dff3ff; border: 1px solid rgba(160, 210, 235, .35); border-radius: 6px; padding: 5px 12px; cursor: pointer; font: 12px/1.5 "Microsoft YaHei", system-ui, sans-serif; backdrop-filter: blur(4px); }
+      #views button:hover { background: rgba(120, 200, 235, .3); }
+      #panel { position: absolute; right: 14px; top: 16px; bottom: 16px; z-index: 6; width: 300px; overflow-y: auto; display: flex; flex-direction: column; gap: 10px; font: 12px/1.5 "Microsoft YaHei", system-ui, sans-serif; color: rgba(234, 246, 255, 0.9); scrollbar-width: thin; }
+      #panel .card { background: rgba(5, 18, 28, 0.55); border: 1px solid rgba(160, 210, 235, 0.25); border-radius: 10px; backdrop-filter: blur(4px); overflow: hidden; flex: none; }
+      #panel .card-head { display: flex; align-items: center; gap: 8px; padding: 6px 12px; }
+      #panel .card-title { flex: 1; text-align: left; background: none; border: 0; color: inherit; font: inherit; font-size: 13px; letter-spacing: .5px; cursor: pointer; padding: 3px 0; }
+      #panel .card-head::after { content: "▸"; opacity: .7; }
+      #panel .card.open .card-head::after { content: "▾"; }
+      #panel .layer-box { accent-color: #78c8eb; cursor: pointer; }
+      #panel .card-body { padding: 0 12px 10px; display: flex; flex-direction: column; gap: 8px; }
+      /* 作者样式会盖掉 hidden 属性的 UA display:none，必须显式补一条。 */
+      #panel .card-body[hidden] { display: none; }
+      #panel .group { font-size: 11px; opacity: .65; margin-top: 4px; }
+      #panel .row { display: grid; grid-template-columns: 74px 52px 1fr; gap: 6px; align-items: center; }
+      #panel .row.wide { grid-template-columns: 74px 1fr; }
+      #panel .row.level { grid-template-columns: 74px 56px 46px 1fr; }
+      #panel .row .name { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+      #panel .row .val { text-align: right; font-family: Consolas, monospace; opacity: .85; }
+      #panel .row input[type="range"], #panel .row select { width: 100%; }
+      #panel .row input[type="color"] { width: 100%; height: 22px; padding: 0; border: 1px solid rgba(160, 210, 235, 0.35); border-radius: 4px; background: none; }
+      #panel .card-foot { display: flex; gap: 8px; justify-content: flex-end; padding-top: 6px; border-top: 1px solid rgba(160, 210, 235, 0.18); }
+      #panel button { background: rgba(120, 200, 235, .16); color: #dff3ff; border: 1px solid rgba(160, 210, 235, .35); border-radius: 5px; padding: 2px 10px; cursor: pointer; font: inherit; }
+      #panel button:hover { background: rgba(120, 200, 235, .3); }
+      #toast { position: absolute; left: 50%; bottom: 84px; transform: translateX(-50%); z-index: 9; background: rgba(5, 18, 28, .85); border: 1px solid rgba(160, 210, 235, .35); color: #dff3ff; border-radius: 6px; padding: 6px 14px; font: 12px/1.5 "Microsoft YaHei", sans-serif; opacity: 0; transition: opacity .2s; pointer-events: none; }
+      #toast.show { opacity: 1; }
+    </style>
+  </head>
+  <body>
+    <div id="app"></div>
+    <div id="bottombar"><div id="cam"><b>视角</b><span class="val" id="cam-val">装配中…</span><button id="cam-copy" type="button">复制</button></div></div>
+    <div id="panel"></div>
+    <pre id="error"></pre>
+    <script>window.CESIUM_BASE_URL = "/cesium/";</script>
+    <script type="module" src="/src/main.ts"></script>
+  </body>
+</html>

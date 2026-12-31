@@ -1,0 +1,56 @@
+{
+  "name": "@dredge3d/engine",
+  "version": "0.1.2",
+  "description": "Dredge3D engine — high-end 3D GIS visualization runtime (Cesium-based) with plugin and offline licensing support",
+  "type": "module",
+  "license": "MIT",
+  "homepage": "https://github.com/0mao0/Dredge3D",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/0mao0/Dredge3D.git",
+    "directory": "packages/engine"
+  },
+  "keywords": [
+    "3d",
+    "gis",
+    "cesium",
+    "water",
+    "sky",
+    "dredge3d"
+  ],
+  "main": "./dist/index.js",
+  "module": "./dist/index.js",
+  "types": "./dist/index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "import": "./dist/index.js"
+    }
+  },
+  "files": [
+    "dist",
+    "README.md"
+  ],
+  "sideEffects": false,
+  "publishConfig": {
+    "access": "public"
+  },
+  "scripts": {
+    "build": "vite build && tsc -p tsconfig.build.json",
+    "typecheck": "tsc --noEmit",
+    "test": "vitest run"
+  },
+  "peerDependencies": {
+    "cesium": "^1.146.0"
+  },
+  "dependencies": {
+    "@noble/ed25519": "^3.0.0"
+  },
+  "devDependencies": {
+    "@types/node": "26.6.6",
+    "cesium": "1.146.0",
+    "typescript": "^7.0.2",
+    "vite": "^8.3.5",
+    "vitest": "^5.0.5"
+  }
+}

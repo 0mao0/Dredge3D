@@ -1,0 +1,31 @@
+{
+  "name": "dredge3d",
+  "version": "0.1.1",
+  "private": true,
+  "description": "Dredge3D — high-end Web3D / 3D GIS visualization engine core (Cesium-based) and demo",
+  "type": "module",
+  "license": "MIT",
+  "workspaces": [
+    "packages/*",
+    "apps/*"
+  ],
+  "scripts": {
+    "dev": "npm run dev -w @dredge3d/demo",
+    "preview": "npm run preview --workspace @dredge3d/demo",
+    "test": "npm run test --workspaces --if-present",
+    "typecheck": "npm run typecheck --workspaces --if-present",
+    "build": "npm run build --workspaces --if-present",
+    "gate:dep-scan": "node scripts/dep-scan.mjs",
+    "gate": "npm run typecheck && npm run gate:dep-scan && npm run test && npm run build",
+    "verify:visual": "node apps/demo/scripts/verify-visual.mjs"
+  },
+  "engines": {
+    "node": ">=22"
+  },
+  "overrides": {
+    "cesium": "1.146.0",
+    "@cesium/engine": "26.4.0",
+    "@cesium/widgets": "16.3.0",
+    "@cesium/core": "0.1.0"
+  }
+}

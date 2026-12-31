@@ -1,0 +1,25 @@
+{
+  "name": "@dredge3d/demo",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Dredge3D demo host — boots the engine with the default scene content",
+  "license": "MIT",
+  "type": "module",
+  "scripts": {
+    "dev": "vite",
+    "build": "vite build",
+    "preview": "vite preview",
+    "typecheck": "tsc --noEmit"
+  },
+  "dependencies": {
+    "@dredge3d/engine": "*",
+    "cesium": "1.146.0",
+    "stats.js": "^0.17.0"
+  },
+  "devDependencies": {
+    "@types/node": "^26.6.6",
+    "@types/stats.js": "^0.17.4",
+    "typescript": "^7.0.2",
+    "vite": "^8.3.5"
+  }
+}

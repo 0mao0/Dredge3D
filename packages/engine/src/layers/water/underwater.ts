@@ -1,0 +1,1350 @@
+import * as Cesium from "cesium";
+import type { SkyEnvironmentSource } from "../../core/context";
+import { debugHook, debugRelease } from "../../core/debug";
+import { M_PER_DEG_LAT, metersPerDegLon } from "../../core/geo";
+import { WATER_WAVE_GLSL } from "../../core/waterModel";
+import { isUnderwaterStageActive } from "../../core/underwaterBlend";
+import { updateUnderwaterState, getUnderwaterFactor, isUnderwater } from "../../core/underwaterState";
+import { waterMeters, waterMetersPerDegLon } from "./mesh";
+import { FFT_DISPLACE_GLSL, WATER_DETAIL_GLSL } from "./shaders";
+import { attachCausticField } from "./causticField";
+import { SAND_GLSL } from "../../core/sandGlsl";
+import { followBackground } from "./stageOrder";
+
+/**
+ * 水下水平边界（作业带）：滩面热力图/堤/管线/两块草格的实际布设范围。
+ * 水下漂出这个带就只剩雾与荒海底，钳回带内。
+ * 水上不拦——卫星影像铺得远，水面以上自由飞是正常观感。
+ */
+
+
+/**
+ * 物理级水下后处理着色器：
+ * 1. 基于站点局部 ENU 坐标系重建像素世界坐标与视线方向，消除 ECEF 倾斜与大坐标浮点抖动；
+ * 2. 真实 Beer-Lambert 波长选择性吸收（红光先衰、青绿次之、深海呈蔚蓝）与解析体积内散射；
+ * 3. 多尺度波浪法线扰动的水面底面渲染：48.6° 临界角内折射实时天空/云层与太阳光晕（斯涅尔窗），
+ *    临界角外呈现深海蔚蓝全内反射（TIR）起伏波纹，并按到水面距离融入深水；
+ * 4. 沿折射太阳方向投影到海底的锐利双层色散焦散网格（结合屏幕导数重建海底法线）；
+ * 5. 沿视线与太阳投影的体积阳光光柱（God Rays，兼顾仰视水面与平视海底）；
+ * 6. 3D 视差微粒悬浮物（Marine Snow），具备深度遮挡与像素级锐利度；
+ * 7. 逐像素波浪弯液面（Meniscus）分屏过渡，实现水上到水下的自然入水衔接；
+ * 8. 破水瞬间镜头水膜与滑珠：斑块状折射薄膜＋稀疏大珠带下滑拖尾（仅露气侧）。
+ */
+export const UNDERWATER_SOURCE = /* glsl */ `
+uniform sampler2D colorTexture;
+uniform sampler2D depthTexture;
+uniform sampler2D u_skyEnv;
+uniform float u_skyEnvOn;
+uniform float u_time;
+uniform float u_depth;      // 相机入水深度（米，非负）
+uniform vec2 u_cameraWaterXY; // 相机在水面网格中的米坐标
+uniform sampler2D u_reflectBed;
+uniform vec4 u_bedRect; // 水面米坐标：西南角、覆盖宽高
+uniform vec2 u_bedRange;
+uniform float u_bedScale; // 0 = 当前没有可见的有效海床
+uniform float u_lensDrops;  // 镜头水滴强度（0=关）：出水瞬间留在露气半球上的水珠+飞溅微滴
+uniform float u_lineShift;  // 水线画面抬升偏移（米）：破水瞬间构图，正=水线在画面上移，0＝居中分屏
+uniform float u_camRelZ;    // 相机相对实时水面高度（米：正=水上，负=水下）
+uniform float u_murk;       // 内散射强度倍数
+uniform float u_shafts;     // 体积光柱强度（0=关）
+uniform float u_shadowActive;
+uniform vec3 u_shadowEye;
+uniform mat3 u_worldToShadow;
+uniform float u_abs;        // 水体消光/能见度倍率
+uniform float u_causticsAmt; // 海底焦散增益强度（0=关，1=demo 全量）
+uniform sampler2D u_caustics; // 焦散光场（demo causticCode 光子溅射，17m 周期）
+uniform float u_causticsOn;  // 1=光场纹理有效；0=无浮点缓冲/首帧前 → 焦散增益恒 1
+uniform float u_exposure;   // 收尾曝光
+uniform float u_snow;       // 悬浮颗粒强度（0=关）
+uniform vec3 u_tint;        // 水体主色调
+uniform float u_eta;        // 水→空折射率（默认 1.333＝物理 48.6° 斯涅尔窗；调小可撑大天窗开度）
+uniform float u_surfaceRipple; // 浪底折射波纹强度倍率（默认 1.0）
+uniform float u_skyGain;    // 斯涅尔窗内天空透射亮度倍率（默认 1.18）
+uniform float u_tirContrast;   // 窗外全内反射液态波纹对比度（默认 1.0）
+uniform float u_seaZ;       // 实时水面高程（场景米）
+uniform float u_uwFactor;   // 全局水下平滑因子（0=水上，1=全入水）
+uniform vec3 u_upWC;        // 站点局部天顶（ECEF）
+uniform vec3 u_eastWC;      // 站点局部正东（ECEF）
+uniform vec3 u_northWC;     // 站点局部正北（ECEF）
+uniform vec3 u_origin;      // 站点 ECEF 原点（高程 0）
+// —— 与水面网格同源的海浪场（2026-12-05）：同一张 FFT 法线纹理 + 同一个 waterSurface()。
+uniform sampler2D u_nm;        // 网格 u_nm 的同一绑定对象（活谱或烘焙图，永不脱拍）
+uniform float u_hasWave;       // 0＝拿不到水面（回退程序化波列）
+uniform float u_fftOn;         // 1＝活谱；0＝烘焙图滚动（与网格 shaders.ts 同步）
+uniform float u_normalTile;    // 法线平铺周期米（FFT_L=356 或烘焙 512）
+uniform float u_waveTime;      // WaterClock.seconds：与网格同一个波场时钟
+uniform float u_waveScale;     // 波高倍率（与网格同一参数）
+uniform vec2 u_waveOrigin;     // 站点 ENU 原点的水面平面米坐标（p 帧＝waterMeters 平面）
+uniform vec2 u_waveSxy;        // ENU 米→水面平面米的轴向比例
+uniform vec2 u_waveFocus;      // 网格当前焦点（水面平面米），win 距离窗中心
+in vec2 v_textureCoordinates;
+
+// 光谱消光基底（1/米）：demo medium() 逐字 σ（红光吸收远快于蓝光）；
+// u_abs 为相对倍率（0.30＝demo 默认口径），改滑条线性缩放不重标定。
+const vec3 UW_K_EXT = vec3(0.141, 0.076, 0.061);
+const vec3 UW_K_FOG = vec3(0.105, 0.040, 0.024);
+const float UW_VEIL = 0.30;      // 均匀内散射veil增益（demo 无此项，仅辅助氛围）
+// demo medium() 的 clear 掩码＝阳光层悬浮沉积物折减 (1-.46·clear)；clear=1 时即 0.54。
+// 本引擎的浅海场景整层属阳光层，故 0.54 烧进默认口径；u_abs 滑条仍线性缩放。
+vec3 uwKExt() { return UW_K_EXT * (u_abs / 0.30) * 0.54; }
+vec3 uwKFog() { return UW_K_FOG * (u_abs / 0.30); }
+
+// 屏幕 UV -> 世界空间视线方向：使用近平面 z=-1.0 反投影（eye.w = +1/near 恒正），
+// 彻底规避极小 near 与超大 far（如水下视角 near=0.1m, far=7.6e6m）在 z=+1.0 处的
+// float32 灾难性相消（eye.w → 0 → NaN 导致全屏黑屏）。
+vec3 uwRayDir(vec2 uv) {
+  vec2 ndc = uv * 2.0 - 1.0;
+  vec4 clip = vec4(ndc, -1.0, 1.0);
+  vec4 eye = czm_inverseProjection * clip;
+  return normalize(czm_inverseViewRotation * (eye.xyz / eye.w));
+}
+
+// 交错梯度噪声：高频采样抖动平滑，无明显颗粒斑块
+float uwIgn(vec2 fragCoord) {
+  vec3 magic = vec3(0.06711056, 0.00583715, 52.9829189);
+  return fract(magic.z * fract(dot(fragCoord, magic.xy)));
+}
+
+float uwHash2(vec2 p) {
+  vec3 p3 = fract(vec3(p.xyx) * 0.1031);
+  p3 += dot(p3, p3.yzx + 33.33);
+  return fract((p3.x + p3.y) * p3.z);
+}
+
+float uwHash3(vec3 p) {
+  p = fract(p * 0.1031);
+  p += dot(p, p.zyx + 31.32);
+  return fract((p.x + p.y) * p.z);
+}
+
+float uwNoise2(vec2 p) {
+  vec2 i = floor(p);
+  vec2 f = fract(p);
+  vec2 u = f * f * (3.0 - 2.0 * f);
+  float a = uwHash2(i);
+  float b = uwHash2(i + vec2(1.0, 0.0));
+  float c = uwHash2(i + vec2(0.0, 1.0));
+  float d = uwHash2(i + vec2(1.0, 1.0));
+  return mix(mix(a, b, u.x), mix(c, d, u.x), u.y);
+}
+
+// 解析梯度噪声：同时返回噪声值与解析偏导，供波浪细纹与云层使用
+vec3 uwNoise2D(vec2 p) {
+  vec2 i = floor(p);
+  vec2 f = fract(p);
+  vec2 u = f * f * (3.0 - 2.0 * f);
+  vec2 du = 6.0 * f * (1.0 - f);
+  float a = uwHash2(i);
+  float b = uwHash2(i + vec2(1.0, 0.0));
+  float c = uwHash2(i + vec2(0.0, 1.0));
+  float d = uwHash2(i + vec2(1.0, 1.0));
+  float v = mix(mix(a, b, u.x), mix(c, d, u.x), u.y);
+  float dx = du.x * ((b - a) + (a - b - c + d) * u.y);
+  float dy = du.y * ((c - a) + (a - b - c + d) * u.x);
+  return vec3(v, dx, dy);
+}
+
+float uwFbm2(vec2 p) {
+  float s = 0.0;
+  float a = 0.5;
+  mat2 rot = mat2(0.80, 0.60, -0.60, 0.80);
+  for (int i = 0; i < 4; i++) {
+    s += a * uwNoise2(p);
+    p = rot * p * 2.03 + vec2(13.7, 7.1);
+    a *= 0.5;
+  }
+  return s;
+}
+
+// 场景主深度反解距离（米）：czm_windowToEyeCoordinates 内部直接处理 LOG_DEPTH 并返回齐次眼坐标，
+// 不可预先调用 czm_reverseLogDepth，且必须防 eyeCoord.w=0 并除以 eyeCoord.w。
+float uwSceneDistance(vec2 uv) {
+  float raw = texture(depthTexture, uv).r;
+  if (raw >= 0.999999) return 1.0e6;
+  vec4 eyeCoord = czm_windowToEyeCoordinates(czm_viewport.xy + uv * czm_viewport.zw, raw);
+  if (abs(eyeCoord.w) < 1e-12) return 1.0e6;
+  return length(eyeCoord.xyz / eyeCoord.w);
+}
+
+${WATER_WAVE_GLSL}
+${FFT_DISPLACE_GLSL}
+${WATER_DETAIL_GLSL}
+
+// 毛细/碎浪蕾丝：FFT 活谱波段只到 3.2m，0.2~0.9m 的液态碎边与三层域扭曲噪声
+// 仍走程序化——同源与回退两条路共用这一段（旧 6 弦波的短波部分原样保留）。
+// 返回 vec3(height, dH/dx, dH/dy)（ENU 米制），detailK<=0.02 时整段静默。
+vec3 uwSurfaceRipple(vec2 p, float t, float detailK) {
+  float h = 0.0;
+  vec2 grad = vec2(0.0);
+  if (detailK > 0.02) {
+    // 短波与毛细碎浪：随距离衰减防锯齿，赋予斯涅尔窗临界角边缘丰富液态蕾丝质感
+    vec2 d4 = vec2(-0.883, -0.469);
+    float k4 = 6.2831853 / 0.86;
+    float a4 = 0.0125 * detailK;
+    float ph4 = dot(d4, p) * k4 - t * 5.20 + 0.8;
+    h += a4 * sin(ph4);
+    grad += a4 * k4 * d4 * cos(ph4);
+
+    vec2 d5 = vec2(0.616, 0.788);
+    float k5 = 6.2831853 / 0.42;
+    float a5 = 0.0068 * detailK;
+    float ph5 = dot(d5, p) * k5 - t * 6.90 + 2.1;
+    h += a5 * sin(ph5);
+    grad += a5 * k5 * d5 * cos(ph5);
+
+    vec2 d6 = vec2(-0.240, 0.971);
+    float k6 = 6.2831853 / 0.21;
+    float a6 = 0.0036 * detailK * detailK;
+    float ph6 = dot(d6, p) * k6 - t * 8.60 + 4.3;
+    h += a6 * sin(ph6);
+    grad += a6 * k6 * d6 * cos(ph6);
+
+    // 三层域扭曲解析梯度噪声：打破规则波列，刻画图2边缘细碎液态岛屿
+    vec3 r1 = uwNoise2D(p * 1.45 + vec2(t * 0.45, -t * 0.34));
+    vec3 r2 = uwNoise2D(p * 3.60 + vec2(-t * 0.62, t * 0.52) + r1.yz * 0.48);
+    vec3 r3 = uwNoise2D(p * 8.40 + vec2(t * 0.85, t * 0.72) + r2.yz * 0.35);
+    h += ((r1.x - 0.5) * 0.032 + (r2.x - 0.5) * 0.015 + (r3.x - 0.5) * 0.006 * detailK) * detailK;
+    grad += (r1.yz * 0.16 + r2.yz * 0.17 + r3.yz * 0.15 * detailK) * detailK;
+  }
+  return vec3(h, grad);
+}
+
+// 与水上水面网格对齐的舒展涌浪场：
+// 1. 长涌（waterSurface + 主活谱 u_nm）与水上网格完全同相位、同高度位移；
+// 2. 精简为单组柔和次级旋转谱（5.2×）与轻度单阶解析毛细波，避免过陡法线把 48.6° 斯涅尔窗
+//    全部压入全内反射变成不透明镜面，同时也消除贴近水面时的欠采样马赛克块。
+vec3 uwSurfaceSourced(vec2 pEnu, float t, float detailK) {
+  vec2 p = u_waveOrigin + pEnu * u_waveSxy;
+  vec4 wv = waterSurface(p, u_waveFocus, u_waveTime, u_waveScale);
+  float waveScale = clamp(u_waveScale, 0.0, 1.0);
+  vec2 uv = p / u_normalTile;
+  uv += (1.0 - u_fftOn) * u_waveTime * vec2(0.006, 0.003);
+  vec4 spectrum = texture(u_nm, fract(uv));
+  vec2 slopeA = waterSpectrumSlope(spectrum.rgb);
+  float windward = clamp(0.57 + dot(slopeA + wv.yz, vec2(0.9, 1.9)), 0.0, 1.0);
+
+  // 柔和次级旋转谱（与水上 shaders.ts 对齐，保持舒展连贯的海浪折射轮廓）
+  mat2 rotB = mat2(0.7986, -0.6018, 0.6018, 0.7986);
+  vec2 stretchB = vec2(1.0, 1.18);
+  vec2 uvB = (rotB * uv) * (5.2 * stretchB) + vec2(0.31, 0.57) + vec2(0.008, -0.005) * u_waveTime;
+  vec3 fineB = texture(u_nm, fract(uvB)).rgb * 2.0 - 1.0;
+  vec2 rawB = (-fineB.xy / max(fineB.z, 0.45)) * stretchB;
+  vec2 slopeB = (transpose(rotB) * rawB) * (0.65 + 0.35 * windward) * 0.15;
+
+  // 轻度近景解析毛细波：丝滑无颗粒，给天窗边缘与窗外水幕提供流动液态浪纹
+  vec2 microGrad = vec2(0.0);
+  float nearRipple = detailK * detailK;
+  if (nearRipple > 0.01) {
+    mat2 windFrame = mat2(0.8910, 0.4540, -0.4540, 0.8910);
+    vec2 aniso = vec2(0.95, 1.85);
+    vec2 wp = (windFrame * pEnu) * aniso;
+    vec3 n1 = uwNoise2D(wp * 0.95 + vec2(t * 0.42, -t * 0.28));
+    vec2 localG = (n1.yz * 0.058) * aniso;
+    microGrad = (transpose(windFrame) * localG) * (0.45 + 0.55 * windward) * nearRipple;
+  }
+
+  float chopWeight = clamp(detailK * 1.1 + 0.14, 0.0, 1.0);
+  float ripGain = max(u_surfaceRipple, 0.0);
+  vec2 slope = wv.yz * (0.65 + 0.35 * ripGain) + (slopeA * 0.58 + slopeB * chopWeight * 1.25) * waveScale * ripGain;
+  return vec3(wv.x + fftHeightRaw(p) * wv.w * u_waveScale, slope * u_waveSxy + microGrad * waveScale * ripGain);
+}
+
+// 统一入口：有水面源走同源波场，拿不到（无网格/降级）才用旧程序化涌浪波列回退。
+vec3 uwSurfaceWave(vec2 pEnu, float t, float detailK) {
+  if (u_hasWave > 0.5) return uwSurfaceSourced(pEnu, t, detailK);
+  // 回退：原 3 组中涌 + 共用蕾丝（改造前的完整口径，行为与旧版逐字一致）
+  float h = 0.0;
+  vec2 grad = vec2(0.0);
+  {
+    vec2 d = vec2(0.866, 0.500);
+    float k = 6.2831853 / 6.2;
+    float a = 0.062;
+    float ph = dot(d, pEnu) * k - t * 2.15 + 0.4;
+    h += a * sin(ph);
+    grad += a * k * d * cos(ph);
+  }
+  {
+    vec2 d = vec2(-0.422, 0.906);
+    float k = 6.2831853 / 3.1;
+    float a = 0.036;
+    float ph = dot(d, pEnu) * k - t * 2.95 + 1.9;
+    h += a * sin(ph);
+    grad += a * k * d * cos(ph);
+  }
+  {
+    vec2 d = vec2(0.292, -0.956);
+    float k = 6.2831853 / 1.65;
+    float a = 0.022;
+    float ph = dot(d, pEnu) * k - t * 3.85 + 3.2;
+    h += a * sin(ph);
+    grad += a * k * d * cos(ph);
+  }
+  vec3 rip = uwSurfaceRipple(pEnu, t, detailK);
+  return vec3(h + rip.x, grad + rip.yz);
+}
+
+vec3 uwDeepBlue(vec3 rdENU, vec3 light);
+
+// 按真实出水方向在线性 HDR 空间采样 512×256 天空半球环境图（保留完整低空云层与蓝天层次），
+// 仅做轻度清澈水体光谱偏色，去掉重青绿底色洗白，让斯涅尔窗清晰透出外界蓝天白云。
+vec3 uwRefractedSky(vec3 refrENU, vec3 sunENU, float t) {
+  float elev = clamp(refrENU.z, 0.015, 1.0);
+  if (u_skyEnvOn > 0.5) {
+    // 按真实仰角映射（只在贴地平线 2° 内微抬避开接缝），完整保留中低空云团与天空渐变。
+    float domeElev = mix(0.035, 1.0, elev);
+    vec2 envUV = vec2(
+      atan(refrENU.y, refrENU.x) / 6.283185307 + 0.5,
+      acos(clamp(domeElev, 0.0, 1.0)) / 1.570796327
+    );
+    vec3 envCol = texture(u_skyEnv, envUV).rgb;
+    vec3 skyLin = pow(max(envCol, vec3(0.0)), vec3(2.2));
+    // 保持蓝天清透蓝、白云洁白明快：极轻水色偏移，避免整片天窗被青绿底色糊平。
+    float zenithGain = 0.78 + 0.42 * elev;
+    vec3 waterSky = skyLin * u_skyGain * vec3(0.84, 0.98, 1.05) * zenithGain;
+    vec3 grazeTint = vec3(0.018, 0.115, 0.185);
+    return mix(grazeTint, waterSky, smoothstep(0.01, 0.14, elev));
+  }
+  // 鲜明通透的天蓝色穹顶（与洁白云团拉开清晰层次）
+  vec3 horizon = vec3(0.50, 0.80, 0.98);
+  vec3 zenith = vec3(0.09, 0.48, 0.94);
+  vec3 sky = mix(horizon, zenith, pow(elev, 0.48));
+
+  // 程序化积云穹顶（投影至高空平面）：留出充足蓝天间隙的洁白云团
+  vec2 cloudPos = refrENU.xy / (elev + 0.24) * 1.05 + vec2(t * 0.008, t * 0.004);
+  float cBase = uwFbm2(cloudPos);
+  float cDetail = uwFbm2(cloudPos * 2.9 - vec2(t * 0.012, -t * 0.006));
+  float cloud = smoothstep(0.50, 0.78, cBase * 0.68 + cDetail * 0.32);
+  float sunDot = max(dot(refrENU, sunENU), 0.0001);
+  vec3 cloudShade = mix(vec3(0.58, 0.75, 0.90), vec3(1.16, 1.17, 1.18), smoothstep(0.36, 0.84, cBase + 0.26 * sunDot));
+  cloudShade += vec3(0.24, 0.22, 0.18) * pow(sunDot, 5.0);
+  vec3 procSky = mix(sky, cloudShade, cloud * smoothstep(0.02, 0.22, elev) * 0.94);
+  vec3 skyLin = pow(max(procSky, vec3(0.0)), vec3(2.2));
+  vec3 sunGlow = vec3(1.0, 0.99, 0.96) * (
+    pow(sunDot, 6.0) * 0.32 +
+    pow(sunDot, 30.0) * 0.85 +
+    pow(sunDot, 160.0) * 2.10
+  );
+  return skyLin * (u_skyGain / 1.18) * vec3(0.84, 0.98, 1.05) * (0.76 + 0.42 * elev) + sunGlow;
+}
+
+${SAND_GLSL}
+
+// 反射射线与低频实测高程场迭代求交。未命中、越界或超出可见水程时保留水体背景。
+vec3 uwReflectBed(vec3 body, vec2 surfaceXY, float surfaceZ, vec3 mirror, vec3 sunENU) {
+  if (u_bedScale <= 0.0 || mirror.z >= -0.025) return body;
+  vec2 hitXY = surfaceXY;
+  float path = 0.0, depth = 0.0;
+  for (int i = 0; i < 3; ++i) {
+    vec2 bedUV = (hitXY - u_bedRect.xy) / u_bedRect.zw;
+    if (any(lessThan(bedUV, vec2(0.0))) || any(greaterThan(bedUV, vec2(1.0)))) return body;
+    float h = mix(u_bedRange.x, u_bedRange.y, textureLod(u_reflectBed, bedUV, 0.0).r) * u_bedScale;
+    depth = surfaceZ - h;
+    float nextPath = depth / -mirror.z;
+    if (nextPath <= 0.0 || nextPath >= 36.0) return body;
+    if (i == 2 && abs(nextPath - path) > 0.25) return body;
+    path = nextPath;
+    hitXY = surfaceXY + mirror.xy * u_waveSxy * path;
+  }
+  float sunPath = depth / max(0.35, sunENU.z);
+  vec3 light = exp(-uwKExt() * (path + sunPath));
+  float fade = (1.0 - smoothstep(18.0, 36.0, path)) * smoothstep(-0.08, 0.28, sunENU.z);
+  vec3 sand = uwSandAlbedo(hitXY - u_bedRect.xy, depth);
+  vec3 sandLin = pow(max(sand, vec3(0.0)), vec3(2.2));
+  return mix(body, sandLin * (0.28 + 0.30 * max(sunENU.z, 0.0)), light * fade * 0.42);
+}
+
+// 阶段七：水下仰望水面底面 —— 借鉴 anywater 物理斯涅尔窗（重写，不抄代码）：
+// 精确水→空折射（eta=1.333）＋k 判窗内/全内反射＋rs/rp 菲涅尔；临界角边缘用
+// fwidth(k) 一像素软过渡防硬切闪烁；窗内采样 uwRefractedSky（程序化/实景天空＋日华），
+// 窗外（全内反射）走背光深水色；保留 demo 的太阳摇曳波光与破浪泡沫混合。
+vec3 uwWaterUnderside(vec3 rdENU, vec3 roENU, vec3 sunENU, float tSurf, float t, vec3 objectColor, float objectThrough) {
+  vec2 pSurf = roENU.xy + rdENU.xy * tSurf;
+  float detailK = 1.0 - smoothstep(6.0, 48.0, tSurf);
+  vec3 w = uwSurfaceWave(pSurf, t, detailK);
+  // 细波已在采样时过滤，保留长涌对远处浪底法线的影响。
+  vec3 nUp = normalize(vec3(-w.yz, 1.0));
+  // 相机→水面视线与法线夹角 ci；物理默认 eta=1.333 时窗内 ci > cos(48.6°)≈0.661
+  float ci = clamp(dot(rdENU, nUp), 0.0, 1.0);
+  float eta = clamp(u_eta, 1.02, 1.80);
+  float k = 1.0 - eta * eta * (1.0 - ci * ci);
+  float ct = sqrt(max(k, 0.00001));
+  // 临界角边缘抗锯齿：fwidth(k) 给约 1 像素软边（k<0 时窗内折射失效＝全内反射）
+  float edge = clamp(0.6 * fwidth(k), 0.006, 0.19);
+  float window = smoothstep(-edge, edge, k);
+  // 水→空菲涅尔 rs/rp：完整保留物理斯涅尔窗透射（窗心透射≈98%，临界角自然平滑滚落至全内反射），
+  // 去掉人为截断 k<0.14 的二次衰减，避免把有效天窗边缘裁成镜面。
+  float rs = (eta * ci - ct) / (eta * ci + ct);
+  float rp = (ci - eta * ct) / (ci + eta * ct);
+  float fresnel = 0.5 * (rs * rs + rp * rp);
+  float trans = window * (1.0 - fresnel);
+  // 折射出水方向（显式构造；k<0 时 trans=0，方向不参与合成）
+  vec3 above = normalize(eta * (rdENU - ci * nUp) + ct * nUp);
+  vec3 snorkel = normalize(vec3(sunENU.x * 0.76, sunENU.y * 0.66, 0.71 + sunENU.z * 0.28));
+  float sunVis = pow(clamp(dot(rdENU, snorkel), 0.0, 1.0), 19.0);
+  float wavering = pow(clamp(dot(above, sunENU), 0.0, 1.0), 34.0);
+  float sunAccess = 1.0;
+  if (u_skyEnvOn > 0.5) {
+    vec2 sunUV = vec2(
+      atan(sunENU.y, sunENU.x) / 6.283185307 + 0.5,
+      acos(clamp(sunENU.z, 0.0, 1.0)) / 1.570796327
+    );
+    sunAccess = mix(0.25, 1.0, texture(u_skyEnv, sunUV).a);
+  }
+  float sunDay = smoothstep(0.0, 0.14, sunENU.z) * sunAccess;
+  float foamSeed = 0.0;
+  if (u_hasWave > 0.5) {
+    vec2 pw = u_waveOrigin + pSurf * u_waveSxy;
+    foamSeed = texture(u_nm, fract(pw / u_normalTile)).a;
+  }
+  float chopK = 1.0 - smoothstep(65.0, 280.0, tSurf);
+  vec3 through = uwRefractedSky(above, sunENU, t)
+               + vec3(1.0, 0.946, 0.77) * (sunVis * 0.35 + wavering * 1.65) * sunDay;
+  // 透过斯涅尔窗看到的水上场景物体已为 Cesium sRGB，先转线性后再与线性天空融合，
+  // 避免窗外全内反射区域跳过显示编码而把船体压成纯黑剪影。
+  vec3 objectLin = pow(max(objectColor, vec3(0.0)), vec3(2.2));
+  through = mix(through, objectLin * vec3(0.86, 0.98, 1.04), objectThrough);
+  // 窗外全内反射（TIR）：用波面迎光/背光坡度与水底银青反光刻画流动液态波腹，
+  // 避免平缓波面下窗外退化成一块平涂灰蓝幕布；近水平掠射仍平滑汇入远水体。
+  vec3 mirror = reflect(rdENU, nUp);
+  vec2 sunDir2 = normalize(sunENU.xy + vec2(1e-4, 0.0));
+  vec2 viewDir2 = normalize(rdENU.xy + vec2(1e-4, 0.0));
+  float slopeSun = dot(w.yz, sunDir2);
+  float slopeView = dot(w.yz, viewDir2);
+  float slopeMag = length(w.yz);
+  float tirK = clamp(u_tirContrast, 0.0, 2.5);
+  // 迎光波腹（亮海青/银蓝）与背光波谷（深宝石蓝）拉开自然水波明暗起伏
+  float waveRidge = smoothstep(-0.18, 0.22, slopeSun * 1.25 + slopeView * 0.55);
+  float waveCrest = smoothstep(-0.08, 0.24, w.x * 0.45 + slopeMag * 0.75);
+  float waveLit = smoothstep(-0.78, 0.14, mirror.z);
+  float slopeFace = smoothstep(-0.25, 0.55, dot(mirror, snorkel));
+  vec3 shallowSky = vec3(0.012, 0.095, 0.135) * exp(-0.045 * u_depth)
+                  * smoothstep(-0.06, 0.30, sunENU.z) * smoothstep(-0.85, 0.15, mirror.z);
+  vec3 troughCol = vec3(0.0012, 0.022, 0.064);
+  vec3 ridgeCol = vec3(0.016, 0.145, 0.245) * (0.65 + 0.55 * sunDay);
+  vec3 baseBack = mix(troughCol, ridgeCol, mix(0.45, waveRidge, clamp(tirK, 0.0, 1.0)))
+                * (0.62 + 0.48 * waveLit + 0.32 * slopeFace + sunVis * 1.15 + 0.32 * foamSeed);
+  // 液态水膜银青高光与临界角外侧碎浪亮纹（强化水下镜面质感）
+  float silverSheen = pow(clamp(waveRidge * waveCrest, 0.0, 1.0), 1.8) * smoothstep(0.03, 0.26, slopeMag) * (0.45 + 0.55 * detailK);
+  float critLace = exp(-max(-k, 0.0) * 6.0) * (1.0 - window) * smoothstep(-0.20, 0.22, slopeSun + slopeView * 0.5);
+  vec3 mirWater = uwDeepBlue(mirror, snorkel) * (0.46 + 0.44 * sunDay) + shallowSky;
+  vec3 back = mix(baseBack, mirWater, 0.52 * waveLit * (0.45 + 0.55 * slopeFace));
+  back += vec3(0.055, 0.24, 0.32) * (silverSheen * 0.62 + critLace * 0.42) * tirK * (0.45 + 0.55 * sunDay);
+  float graze = (1.0 - smoothstep(0.04, 0.28, ci)) * smoothstep(0.0, 0.25, 1.0 - abs(rdENU.z));
+  vec3 horizonWater = uwDeepBlue(rdENU, snorkel) + vec3(0.009, 0.069, 0.092) * exp(-0.055 * u_depth)
+                    * smoothstep(-0.06, 0.30, sunENU.z) * smoothstep(-0.85, 0.12, rdENU.z);
+  back = mix(back, horizonWater, graze * 0.72);
+  if (window < 1.0 && u_bedScale > 0.0) {
+    vec2 surfaceXY = u_cameraWaterXY + rdENU.xy * tSurf * u_waveSxy;
+    vec3 openWater = back;
+    back = uwReflectBed(openWater, surfaceXY, u_seaZ + u_camRelZ + rdENU.z * tSurf, mirror, sunENU);
+    back = mix(back, openWater, window);
+  }
+  float crestMist = smoothstep(0.55, 1.15, length(w.yz)) * detailK * 0.06;
+  float foam = clamp(0.61 * foamSeed + 0.39 * foamSeed * chopK + crestMist, 0.0, 1.0);
+  vec3 air = vec3(0.34, 0.666, 0.746) * (0.82 + 0.35 * sunVis + 0.36 * foamSeed + 0.23 * foamSeed * detailK);
+  return mix(mix(back, through, trans), air, 0.72 * foam);
+}
+
+// 4 阶 value noise 场（demo field 通道的片元内等效；archive UW_FIELD_GLSL 逐字）。
+float uwVHash(vec3 p) {
+  vec3 p3 = fract(p * vec3(0.1031, 0.1030, 0.0973));
+  p3 += dot(p3, p3.yxz + 33.33);
+  return fract((p3.x + p3.y) * p3.z);
+}
+float uwValue3(vec3 p, float cells) {
+  vec3 a = p * cells;
+  vec3 i0 = floor(a);
+  vec3 i1 = i0 + 1.0;
+  vec3 t = fract(a);
+  t = t * t * (3.0 - 2.0 * t); // smoothstep(0,1,·)
+  float x0 = mod(i0.x, cells), x1 = mod(i1.x, cells);
+  float y0 = mod(i0.y, cells), y1 = mod(i1.y, cells);
+  float z0 = mod(i0.z, cells), z1 = mod(i1.z, cells);
+  return mix(
+    mix(mix(uwVHash(vec3(x0, y0, z0)), uwVHash(vec3(x1, y0, z0)), t.x),
+        mix(uwVHash(vec3(x0, y1, z0)), uwVHash(vec3(x1, y1, z0)), t.x), t.y),
+    mix(mix(uwVHash(vec3(x0, y0, z1)), uwVHash(vec3(x1, y0, z1)), t.x),
+        mix(uwVHash(vec3(x0, y1, z1)), uwVHash(vec3(x1, y1, z1)), t.x), t.y),
+    t.z);
+}
+// demo field 通道：(q=Σ权重, n0, .57n1+.28n2+.15n3, hash)——.w 无消费者，置 0。
+vec4 uwFieldSample(vec3 p) {
+  float n0 = uwValue3(p, 8.0);
+  float n1 = uwValue3(p, 16.0);
+  float n2 = uwValue3(p, 32.0);
+  float n3 = uwValue3(p, 64.0);
+  return vec4(n0 * 0.53 + n1 * 0.27 + n2 * 0.135 + n3 * 0.065,
+              n0, 0.57 * n1 + 0.28 * n2 + 0.15 * n3, 0.0);
+}
+
+// 阶段六：焦散汇聚比改由 causticField pass（demo causticCode 光子溅射）产出的
+// 768² 光场纹理承担；此处的旧解析 12 分量余弦坡度列已删除（稀疏细线根因）。
+
+// demo deepBlue()：随视线方向变化的深水背景色（above² 渐变＋太阳向 pow9 辉光）。
+vec3 uwDeepBlue(vec3 rdENU, vec3 light) {
+  float above = smoothstep(-0.53, 0.59, rdENU.z);
+  float glow = pow(clamp(dot(rdENU, light), 0.0, 1.0), 9.0);
+  return mix(vec3(0.001, 0.017, 0.041), vec3(0.008, 0.228, 0.393), above * above)
+       + glow * vec3(0.087, 0.401, 0.441);
+}
+
+// 将日照层远水的暗部映射到显示亮度；近处场景颜色已经过 Cesium 输出，不重复编码。
+// 深水保留柔和下限（0.35），避免深潜时水体退化成纯黑虚空。
+vec3 uwFarDisplay(vec3 color, float waterPath, float sunHeight) {
+  float depthFade = mix(0.35, 1.0, exp(-0.032 * u_depth));
+  float sunlit = smoothstep(-0.06, 0.30, sunHeight) * depthFade;
+  float waterShare = smoothstep(5.0, 38.0, waterPath);
+  return mix(color, pow(clamp(color, 0.0, 1.0), vec3(1.0 / 2.2)), sunlit * waterShare);
+}
+
+// 水面底面光学（斯涅尔窗、全内反射、浪底气膜）全部在线性 HDR 空间计算，
+// 经 ACES 后编码到 sRGB 显示空间；当水面已被长水程透射率完全吸收（surfaceVis→0）时，
+// 严格退化为 uwFarDisplay，保证水平线 rdENU.z=0 上下两侧 C0 连续，杜绝深水蓝黑硬切线。
+vec3 uwSurfaceDisplay(vec3 color, float surfaceVis, float sunHeight, float waterPath) {
+  vec3 farCol = uwFarDisplay(color, waterPath, sunHeight);
+  float sunlit = smoothstep(-0.08, 0.25, sunHeight);
+  float farShare = smoothstep(5.0, 38.0, waterPath);
+  float invGamma = mix(1.0 / 1.85, 1.0 / 2.2, farShare);
+  vec3 encoded = pow(clamp(color, 0.0, 1.0), vec3(invGamma));
+  vec3 surfCol = mix(color, encoded, mix(0.60, 1.0, sunlit));
+  return mix(farCol, surfCol, clamp(surfaceVis, 0.0, 1.0));
+}
+
+// 计算场景受光表面的焦散增益，单位增益保持原始材质亮度。
+float uwSeabedCausticsGain(vec3 roENU, vec3 rdENU, vec3 sunENU, float dist, float effDepth, float t) {
+  if (u_causticsAmt <= 0.001) return 1.0;
+  if (u_causticsOn < 0.5) return 1.0;
+  if (dist > 140.0) return 1.0;
+  vec3 relPos = rdENU * dist;
+  float bedDepth = effDepth - relPos.z;
+  if (bedDepth <= 0.05) return 1.0;
+
+  // 屏幕导数重建海底局部几何法线：焦散随地形坡度起伏、背光面收。
+  vec3 dPdx = dFdx(relPos);
+  vec3 dPdy = dFdy(relPos);
+  vec3 geoN = cross(dPdx, dPdy);
+  float nLen = length(geoN);
+  geoN = nLen > 1e-6 ? (geoN / nLen) : vec3(0.0, 0.0, 1.0);
+  if (dot(geoN, rdENU) > 0.0) geoN = -geoN;
+
+  vec3 light = normalize(vec3(sunENU.x * 0.76, sunENU.y * 0.66, 0.71 + sunENU.z * 0.28));
+  float sunFacing = max(dot(geoN, light), 0.0) * smoothstep(0.0, 0.20, sunENU.z);
+
+  // 阶段六：demo sunlight() 逐字口径 —— 沿 snorkel 光向投回水面，云场调制后
+  // 5-tap 采样光子焦散光场（17m 周期循环纹理）。
+  vec2 bedXY = roENU.xy + relPos.xy;
+  vec2 q = bedXY + light.xy * (bedDepth / light.z);
+  vec4 cloud = uwFieldSample(vec3(q * 0.042, t * 0.009 + 0.491));
+  vec2 cuv = (q + 0.31 * cloud.xy) / 17.0;
+  float blur = 0.00082 + 0.000113 * max(0.0, bedDepth);
+  vec2 ca = vec2(0.934, 0.36) * blur;
+  vec2 cb = vec2(-ca.y, ca.x);
+  float focus = textureLod(u_caustics, cuv, 0.0).x * 0.36
+    + 0.16 * (textureLod(u_caustics, cuv + ca, 0.0).x
+            + textureLod(u_caustics, cuv - ca, 0.0).x
+            + textureLod(u_caustics, cuv + cb, 0.0).x
+            + textureLod(u_caustics, cuv - cb, 0.0).x);
+  // 单位光通量不改底色；压缩聚焦尖峰，云影只调制直射分量。
+  float fluxDelta = (focus - 1.0) / (1.0 + abs(focus - 1.0));
+  float focusGain = 1.0 + fluxDelta * mix(0.46, 0.95, smoothstep(0.33, 0.72, cloud.x));
+
+  // 浅水最亮、深水柔和衰减；远距淡出防高频闪烁。
+  float depthMask = smoothstep(0.05, 0.55, bedDepth) * exp(-bedDepth * 0.052);
+  float distMask = 1.0 - smoothstep(6.0, 28.0, dist);
+  return mix(1.0, mix(1.0, focusGain, u_causticsAmt), depthMask * distMask * sunFacing);
+}
+
+// 在归一化船壳空间求朝太阳的半射线最近点；只衰减穿过壳体的直射光。
+float uwSunAccess(vec3 p, vec3 lightDir) {
+  vec3 closest = p + lightDir * max(0.0, -dot(p, lightDir));
+  return smoothstep(0.91, 1.05, dot(closest, closest));
+}
+
+// 水下体积内散射（单次散射解析积分）：近处保留海底清透青绿，远处平滑化为深邃蔚蓝大海
+vec3 uwInScatter(vec3 rdENU, float dist, vec3 sunENU) {
+  vec3 kExt = uwKExt();
+  vec3 kFog = uwKFog();
+  vec3 a = max(kExt - kFog * rdENU.z, kExt * 0.55);
+  vec3 integral = (1.0 - exp(-a * dist)) / max(a, vec3(1e-4));
+
+  // 上方来光更亮，越深越沉静；俯视角地板压到 0.35 去自辉白
+  vec3 depthFall = exp(-kFog * u_depth);
+  float mu = max(dot(rdENU, sunENU), 0.0);
+  float upLift = 0.35 + 0.52 * clamp(rdENU.z * 0.5 + 0.5, 0.0, 1.0);
+  float phase = 1.02 + 0.52 * (mu * mu * mu);
+
+  // 浅处碧青、深远处沉稳蔚蓝（饱和化：旧 0.30/0.62/1.16 派生色被 tint 乘淡）
+  vec3 deepTint = u_tint * vec3(0.26, 0.66, 1.22);
+  vec3 shallowTint = u_tint * vec3(0.90, 1.14, 1.08);
+  vec3 waterGlow = mix(deepTint, shallowTint, clamp(upLift * exp(-u_depth * 0.055), 0.0, 1.0));
+  // demo 无均匀内散射veil（水色靠 deepBlue 背景＋trans 混合）；本项降级为辅助氛围 0.30
+  return waterGlow * kExt * depthFall * integral * phase * upLift * UW_VEIL;
+}
+
+// 轻量 2 阶 3D 值噪声：专供体积光柱步进使用，在保持光帘层次的同时把单像素 3D 哈希量削减一半以上。
+vec2 uwFieldSampleFast(vec3 p) {
+  float n0 = uwValue3(p, 8.0);
+  float n1 = uwValue3(p, 16.0);
+  return vec2(n0 * 0.64 + n1 * 0.36, n0);
+}
+
+// 体积阳光光柱（God Rays）：12 步蓝噪抖动积分 + 轻量 2 阶云幕/光柱源，
+// 云影空隙直接早退跳过高频柱采样，在保持柔和丁达尔光束观感下将水下帧率从 ~15 FPS 拉回流畅 60 FPS 档。
+vec3 uwLightShafts(vec3 roENU, vec3 rdENU, vec3 sunENU, float maxDist, float t) {
+  if (u_shafts <= 0.001 || sunENU.z <= 0.0) return vec3(0.0);
+  float gate = mix(0.25, 1.0, smoothstep(-0.72, 0.25, rdENU.z));
+  float d = min(24.0, maxDist);
+  if (d <= 0.3) return vec3(0.0);
+
+  // 平均浪面上的空气到水折射，保持太阳方位；投影、散射与船影共用同一方向。
+  vec2 horizontal = sunENU.xy / 1.333;
+  vec3 light = vec3(horizontal, sqrt(max(0.0, 1.0 - dot(horizontal, horizontal))));
+  gate *= smoothstep(0.0, 0.06, sunENU.z);
+  float mu = clamp(dot(light, rdENU), 0.0, 1.0);
+  float phase = 0.0041 + 0.057 * mu * mu * mu;
+  float stepSize = d / 12.0;
+  mat3 enuToShadow = u_worldToShadow * mat3(u_eastWC, u_northWC, u_upWC);
+  vec3 shadowEye = u_shadowEye;
+  vec3 shadowRay = enuToShadow * rdENU;
+  vec3 shadowLight = normalize(enuToShadow * light);
+  float jitter = uwIgn(gl_FragCoord.xy);
+  float sum = 0.0;
+
+  for (int i = 0; i < 12; i++) {
+    float h = (float(i) + jitter) * stepSize;
+    vec3 pENU = roENU + rdENU * h;
+    float pAbove = rdENU.z * h - u_depth;
+    vec2 st = pENU.xy - light.xy * pAbove / light.z;
+    vec2 shade = uwFieldSampleFast(vec3(st * 0.042, 0.491 + t * 0.009));
+    float cloud = smoothstep(0.49, 0.76, shade.x * 0.62 + 0.38 * shade.y);
+    vec2 column = uwFieldSampleFast(vec3(st * 0.158, 0.351 + t * 0.013));
+    float rays = smoothstep(0.46, 0.77, 0.62 * column.y + 0.38 * column.x);
+    float beam = (0.44 + 1.05 * rays) * cloud + 0.19 * rays;
+    beam = max(0.0, (beam - 0.09) * 1.65);
+    if (beam <= 0.002) continue;
+    float lens = 0.0;
+    if (u_causticsOn > 0.5) {
+      lens = textureLod(u_caustics, (st + 0.31 * shade) / 17.0, 0.0).x;
+    }
+    float attenuation = exp(-0.105 * h + 0.083 * min(pAbove, 0.0));
+    float flux = 0.54 + 0.46 * min(2.84, lens);
+    float access = u_shadowActive > 0.5 ? uwSunAccess(shadowEye + shadowRay * h, shadowLight) : 1.0;
+    sum += access * beam * flux * attenuation;
+  }
+  vec3 lightColor = mix(vec3(0.32, 0.829, 1.0), vec3(0.716, 0.966, 1.0), mu * mu);
+  return lightColor * sum * stepSize * phase * gate * u_shafts;
+}
+
+// 3D 视差悬浮微粒（Marine Snow）：按 5 层 3D 体素精确求视线到微粒中心的垂直距离，
+// 具备真实 3D 视差、几何与水面深度遮挡、以及全分辨率下精致锐利的小光点形态。
+vec3 uwParticles3D(vec3 roENU, vec3 rdENU, float maxDist, float t) {
+  if (u_snow <= 0.001) return vec3(0.0);
+  vec3 sum = vec3(0.0);
+  vec3 kExt = UW_K_EXT * u_abs;
+
+  const float SHELLS[5] = float[5](2.1, 3.8, 6.2, 9.6, 14.5);
+  const float CELLS[5] = float[5](0.72, 1.05, 1.45, 2.05, 2.85);
+
+  for (int i = 0; i < 5; i++) {
+    float fi = float(i);
+    float shellD = SHELLS[i];
+    if (shellD >= maxDist) continue;
+    float cell = CELLS[i];
+
+    // 轻微缓慢上浮与海流侧漂
+    vec3 drift = vec3(
+      t * (0.035 + 0.01 * fi),
+      -t * (0.022 + 0.008 * fi),
+      t * (0.055 + 0.015 * fi)
+    );
+    vec3 pWorld = roENU + rdENU * shellD;
+    vec3 q = (pWorld - drift) / cell;
+    vec3 id = floor(q);
+
+    float h = uwHash3(id + vec3(fi * 17.3, fi * 9.1, fi * 23.7));
+    // 稀疏分布（约 25% 体素含微粒），保持画面通透不杂乱且在近远景均可见精致星点
+    if (h > 0.25) continue;
+
+    vec3 j = vec3(
+      uwHash3(id + vec3(1.7, 3.1, 5.9)),
+      uwHash3(id + vec3(7.3, 2.3, 4.1)),
+      uwHash3(id + vec3(9.7, 6.1, 1.3))
+    );
+    // 微粒限定在体素内部 [0.18, 0.82]，永不跨越体素边界截断
+    vec3 center = (id + 0.18 + 0.64 * j) * cell + drift;
+    vec3 toPart = center - roENU;
+    float proj = dot(toPart, rdENU);
+    if (proj <= 0.5 || proj >= maxDist) continue;
+
+    // 限制微粒处于当前壳层有效厚度内
+    if (abs(proj - shellD) > cell * 0.72) continue;
+
+    float perpDist = length(toPart - rdENU * proj);
+    // 按距相机距离换算像素级精致半径（约 1.1~2.3px 锐利光点，近处偶有微小柔焦亮泡）
+    float sizeRand = fract(h * 41.7);
+    float pxRadius = mix(1.05, 2.20, sizeRand) + step(0.86, sizeRand) * (1.35 - 0.22 * fi);
+    float worldPerPx = proj * 2.0 / max(czm_viewport.w, 600.0);
+    float rad = pxRadius * worldPerPx;
+
+    float disc = smoothstep(rad, rad * 0.28, perpDist);
+    float twinkle = 0.72 + 0.28 * sin(t * (1.3 + 2.4 * sizeRand) + h * 97.0);
+    vec3 trans = exp(-kExt * proj * 0.65);
+    float nearBoost = mix(1.12, 0.52, fi / 4.0);
+    sum += trans * vec3(0.88, 0.98, 1.0) * disc * twinkle * nearBoost;
+  }
+
+  return sum * u_snow * 1.05;
+}
+
+// —— 破水瞬间镜头水膜 ——
+// 罩在镜头上的片状薄水膜：斑块覆盖集中在水线上方一条带内、随时间整体下移，
+// 返回 (覆盖率α, 折射扭曲x, 折射扭曲y)。扭曲幅度 ≤0.01uv——与弯液面折射同量级
+// （弯液面 0.008uv 已实拍验证安全；旧折射小窗的大位移采样是红珠事故同类风险）。
+vec3 uwFilm(vec2 uv, float lineY) {
+  if (u_lensDrops <= 0.002) return vec3(0.0);
+  float band = exp(-((uv.y - lineY - 0.10) / 0.30) * ((uv.y - lineY - 0.10) / 0.30));
+  if (band <= 0.01) return vec3(0.0);
+  vec2 q = uv * vec2(6.0, 9.0) + vec2(0.0, -u_time * 0.05);
+  vec3 n = uwNoise2D(q);
+  vec2 q2 = uv * vec2(13.0, 19.0) + vec2(4.7, -u_time * 0.08);
+  vec3 n2 = uwNoise2D(q2);
+  float cov = smoothstep(0.42, 0.72, n.x * 0.65 + n2.x * 0.35);
+  return vec3(cov * band * 0.55, n.yz * 0.006 + n2.yz * 0.004) * u_lensDrops;
+}
+
+// —— 镜头水滴（破水瞬间）——
+// 刚钻出水面时半球罩露气一侧挂着的水珠：按视口宽高比校正为正圆，避免宽屏拉扁成椭圆气泡。
+vec4 uwLensDroplets(vec2 uv) {
+  if (u_lensDrops <= 0.002) return vec4(0.0);
+  float drop = 0.0;
+  vec3 col = vec3(0.0);
+
+  // 按视口宽高比校正网格尺度，保证水滴为自然正圆而非扁椭圆
+  float aspect = czm_viewport.z / max(czm_viewport.w, 1.0);
+  vec2 gs = vec2(8.0 * aspect, 8.0);
+  vec2 g = uv * gs;
+  vec2 cid = floor(g);
+  vec2 cf = fract(g);
+  float h0 = uwHash2(cid + vec2(7.31, 2.17));
+  float h1 = uwHash2(cid + vec2(3.53, 9.11));
+  float h2 = uwHash2(cid + vec2(1.79, 5.43));
+  if (h2 > 0.66) {
+    vec2 c = vec2(0.25 + 0.5 * h0, 0.25 + 0.5 * h1);
+    float rr = mix(0.20, 0.46, h0 * h1);
+    vec2 d = (cf - c) / rr;                                        // 单位圆盘坐标
+    float dn = length(d);
+    if (dn < 1.0) {
+      // 珠体＝纯加性亮珠：左上镜面高光 + 右下聚光斑 + 缘边细亮圈 + 珠膜微亮底。
+      // 不再采样背景做折射小窗：折射窗在弯液面过渡带与水体合成叠出暗红斑（实拍否决），
+      // 加性亮珠在任何背景上都读作「镜头上的水珠」，且结构上不可能压暗或偏色。
+      float spec = pow(max(0.0, 1.0 - length(d - vec2(-0.40, 0.42)) * 1.6), 6.0);   // 左上高光
+      float caustic = pow(max(0.0, 1.0 - length(d - vec2(0.28, -0.30)) * 2.0), 8.0); // 右下聚光斑
+      float rimLine = smoothstep(0.93, 0.98, dn) * (1.0 - smoothstep(0.98, 1.0, dn)); // 细玻璃亮圈
+      float film = (1.0 - dn) * 0.14;                                                 // 珠膜微亮底
+      col = vec3(1.0, 0.99, 0.95) * spec * 1.2 + vec3(0.85, 0.95, 1.0) * caustic * 0.6
+            + vec3(0.9, 0.98, 1.0) * rimLine * 0.55 + vec3(0.75, 0.88, 0.95) * film;
+      // 滑珠拖尾：水膜从珠底随时间向下滑（破水瞬间的水流感），头亮尾淡、横向窄条
+      float runPos = -fract(u_time * 0.15 + h2 * 7.31) * 1.6;                         // 拖尾头位置（负＝珠下方）
+      float dy = cf.y - c.y;
+      float dHead = dy - runPos;
+      float trailLen = 0.55 + 0.55 * h1;
+      float t01 = clamp(-dHead / trailLen, 0.0, 1.0);                                 // 0＝头 1＝尾
+      float trail = step(dy, 0.0) * step(-trailLen, dHead) * step(dHead, 0.0)
+                  * (1.0 - t01) * (1.0 - smoothstep(0.03, 0.12, abs(cf.x - c.x)));
+      col += vec3(0.72, 0.86, 0.94) * trail * 0.35;
+      drop = max(drop, trail * 0.5);
+      drop = max(drop, 1.0 - smoothstep(0.92, 1.0, dn));
+    }
+  }
+
+  // 飞溅微滴：高频小亮点（破水那一下的细雾）
+  vec2 ms = uv * vec2(17.0, 26.0);
+  vec2 mid = floor(ms);
+  vec2 mf = fract(ms);
+  float mh = uwHash2(mid + vec2(13.7, 29.3));
+  if (mh > 0.94) {
+    vec2 mc = vec2(uwHash2(mid + vec2(4.1, 8.8)), uwHash2(mid + vec2(6.6, 1.9))) * 0.6 + 0.2;
+    float md = length(mf - mc) * 3.2;
+    float speck = 1.0 - smoothstep(0.35, 1.0, md);
+    drop = max(drop, speck * 0.55);
+    col += vec3(0.92, 0.97, 1.0) * speck * 0.55;
+  }
+  return vec4(col, clamp(drop, 0.0, 1.0) * u_lensDrops);
+}
+
+// 查询沿视线位置相对网格波面的有符号高度；不把着色法线细纹误作几何位移。
+float uwSurfaceClearance(vec3 rd, float s) {
+  vec2 p = u_cameraWaterXY + rd.xy * s * u_waveSxy;
+  vec4 w = waterSurface(p, u_waveFocus, u_waveTime, u_waveScale);
+  float height = w.x + fftHeightRaw(p) * w.w * u_waveScale;
+  return u_camRelZ + rd.z * s - height;
+}
+
+// 累计水程，同时保留湿镜头到第一次出水的位置；未出水时返回远哨值。
+// 步进节点与场景深度 limit 解耦（始终按固定 260m 标尺步进，超 limit 截断），
+// 保证船体与后方天空像素采样同一波面网格，杜绝边缘错位与水平阶梯条纹。
+float uwWetPath(vec3 rd, float limit, out float firstExit) {
+  float wet = 0.0, prev = 0.0, a = uwSurfaceClearance(rd, 0.0);
+  bool eyeWet = a < 0.0;
+  firstExit = -1.0;
+  const float MAX_RANGE = 260.0;
+  for (int i = 1; i <= 20; ++i) {
+    float f = float(i) / 20.0;
+    float s = min(MAX_RANGE * f * f * f, limit);
+    if (s <= prev + 1e-5) break;
+    float b = uwSurfaceClearance(rd, s);
+    float portion = a < 0.0 ? 1.0 : 0.0;
+    if ((a < 0.0) != (b < 0.0)) {
+      portion = max(-min(a, b), 0.0) / max(abs(a - b), 1e-7);
+      if (eyeWet && firstExit < 0.0 && a < 0.0 && b >= 0.0) {
+        // 对首次出水交点做 5 次二分精化与线性插值，将交点误差压到亚毫米级，消除阶梯百叶窗。
+        float lo = prev;
+        float hi = s;
+        float clo = a;
+        float chi = b;
+        for (int bi = 0; bi < 5; ++bi) {
+          float mid = 0.5 * (lo + hi);
+          float cm = uwSurfaceClearance(rd, mid);
+          if (cm < 0.0) { lo = mid; clo = cm; } else { hi = mid; chi = cm; }
+        }
+        firstExit = mix(lo, hi, clamp(-clo / max(chi - clo, 1e-6), 0.0, 1.0));
+      }
+    }
+    wet += (s - prev) * portion;
+    prev = s;
+    a = b;
+    if (s >= limit - 1e-5) break;
+  }
+  if (firstExit < 0.0) firstExit = 1.0e20;
+  return wet;
+}
+
+void main() {
+  vec2 uv = v_textureCoordinates;
+  // 沿原始投影视线合成，保持直管轮廓和由深度导数重建的海床法线稳定。
+  float fullSub = 1.0 - smoothstep(-0.52, -0.22, u_camRelZ);
+  vec2 sceneUV = uv;
+  vec3 rd = uwRayDir(sceneUV);
+  vec3 sun = normalize(czm_sunDirectionWC);
+
+  // 转换至站点局部 ENU 坐标系（米制：X 东、Y 北、Z 上）
+  vec3 roWC = czm_viewerPositionWC - u_origin;
+  vec3 roENU = vec3(dot(roWC, u_eastWC), dot(roWC, u_northWC), dot(roWC, u_upWC));
+  vec3 rdENU = normalize(vec3(dot(rd, u_eastWC), dot(rd, u_northWC), dot(rd, u_upWC)));
+  vec3 sunENU = normalize(vec3(dot(sun, u_eastWC), dot(sun, u_northWC), dot(sun, u_upWC)));
+
+  // —— 逐像素水面弯液面（Meniscus）过渡 ——
+  // 在相机前方 0.55m 虚拟镜头面与动态波浪求相对高度，使相机入水/出水时波浪水线柔和起伏扫过屏幕。
+  float lensDist = 0.55;
+  float lensRelZ = uwSurfaceClearance(rdENU, lensDist) - u_lineShift;
+  float rimWidth = max(fwidth(lensRelZ), 0.0007);
+  float stageFade = 1.0 - smoothstep(0.32, 0.62, u_camRelZ);
+  float lensWet = 1.0 - smoothstep(-rimWidth, rimWidth, lensRelZ);
+  float wetGate = mix(lensWet, 1.0, fullSub);
+  float subMask = wetGate * stageFade;
+  float shoreline = smoothstep(-1.5, -0.6, u_camRelZ);
+  float dist = uwSceneDistance(sceneUV);
+  float wetPath = 0.0;
+  float firstExit = 1.0e20;
+  if (shoreline > 0.0) {
+    wetPath = uwWetPath(rdENU, min(dist, 260.0), firstExit);
+    // 只有镜头本身浸水（wetGate > 0）才进入水下光学；露气镜头俯看海面由水面网格直接渲染真实倒影。
+    subMask = mix(subMask, wetGate * smoothstep(0.0, 0.85, wetPath) * stageFade, shoreline);
+    if (firstExit < dist) subMask = max(subMask, lensWet * shoreline * stageFade);
+  }
+  float mr = lensRelZ / rimWidth;
+  float meniscus = 0.16 * exp(-(mr * mr)) * stageFade * (1.0 - fullSub);
+  float mrDark = mr + 1.0;
+  float meniscusShade = exp(-(mrDark * mrDark)) * stageFade * (1.0 - fullSub);
+
+  // 镜头水滴：只留在露气半屏（(1-subMask) 加权），破水档 u_lensDrops>0 才有。
+  // 先于早退分支算好，保证水线以上的空气侧也能挂珠（那侧 subMask≈0 会直接早退）。
+  vec4 drops = uwLensDroplets(uv);
+  // 水珠挂低：越靠近水线越密，往天空方向渐疏（珠受重力下滑）
+  float lineY = 0.5 + 0.5 * clamp((u_lineShift - u_camRelZ) / 0.55, 0.0, 0.9) / 0.577; // 水线在屏幕 y（uv 向上）
+  float hang = exp(-((uv.y - lineY - 0.09) / 0.18) * ((uv.y - lineY - 0.09) / 0.18));
+  // 硬门露气侧：弯液面过渡带（subMask 0.02~0.30）不留珠膜/水珠——与水体合成会叠色；
+  // hang 地板压到 0.05：珠膜贴水线，天空侧收干净（真实破水画面水不挂满天）
+  float vis = (1.0 - lensWet) * (1.0 - fullSub) * stageFade * mix(0.05, 1.0, hang);
+  float dropVis = drops.a * vis;
+  // 水膜：水线上方的斑块状薄水膜（覆盖率 α ＋ 小范围折射扭曲），与珠共用露气门
+  vec3 film = uwFilm(uv, lineY) * vis;
+
+  // 弯液面处微小折射扭曲；纯水上像素直接原样输出（除非有镜头水珠）
+  vec2 colorUV = sceneUV;
+  if (meniscus > 0.001) {
+    vec2 rimUV = clamp(sceneUV + vec2(0.0, meniscus * 0.008 * sign(lensRelZ)), 0.001, 0.999);
+    if (abs(uwSceneDistance(rimUV) - dist) < max(0.3, dist * 0.05)) colorUV = rimUV;
+  }
+  // 薄水层折射已有场景颜色。仅湿镜头像素生效，避免露气俯看水面产生多余折射扭曲。
+  if (shoreline > 0.0 && wetGate > 0.001 && wetPath > 0.001 && wetPath < min(dist, 260.0) - 0.001) {
+    vec2 p = u_cameraWaterXY + rdENU.xy * lensDist * u_waveSxy;
+    vec2 slope = waterSurface(p, u_waveFocus, u_waveTime, u_waveScale).yz;
+    vec3 eyeSlope = czm_viewRotation * (u_eastWC * slope.x + u_northWC * slope.y);
+    vec2 refrUV = clamp(colorUV + clamp(eyeSlope.xy, -0.3, 0.3) * 0.025
+      * shoreline * smoothstep(0.0, 0.7, wetPath), 0.001, 0.999);
+    if (abs(uwSceneDistance(refrUV) - dist) < max(0.3, dist * 0.05)) colorUV = refrUV;
+  }
+  vec4 origTex = texture(colorTexture, colorUV);
+  // 水膜折射背景：扭曲 ≤0.01uv（与弯液面折射同量级，实拍验证安全）；分支外无条件采样
+  vec3 filmCol = texture(colorTexture, clamp(uv + film.yz, vec2(0.002), vec2(0.998))).rgb;
+  if (subMask <= 0.001 && meniscus <= 0.001) {
+    // 纯水上像素：水膜替换式折射（膜内背景轻微扭曲+散射提亮）叠加性亮珠
+    vec3 tinted = filmCol * vec3(0.97, 1.0, 1.03) + vec3(0.04, 0.07, 0.08);
+    vec3 airCol = mix(origTex.rgb, tinted, clamp(film.x, 0.0, 1.0)) + drops.rgb * dropVis;
+    out_FragColor = vec4(airCol, origTex.a);
+    return;
+  }
+
+  float effDepth = u_depth;
+
+  // 计算仰视视线与动态水面的交点距离 tSurf
+  bool hitWaterSurface = false;
+  float tSurf = 1.0e6;
+  float underSideBlend = (1.0 - smoothstep(-0.26, 0.04, u_camRelZ)) * (1.0 - shoreline);
+  if (firstExit < dist && lensWet > 0.0) {
+    tSurf = firstExit;
+    hitWaterSurface = true;
+    // 已确认交点时由镜头湿侧决定覆盖；求交算法的过渡权重不是第二层透明度。
+    underSideBlend = max(fullSub, lensWet);
+  } else if (rdENU.z > 0.0008 && effDepth > 0.02 && underSideBlend > 0.001) {
+    // 两次求根迭代贴合同源波高面：窗缘轮廓与网格几何一致（波高场＝水面网格顶点同一 waterSurface）。
+    float tCur = effDepth / rdENU.z;
+    for (int wi = 0; wi < 2; wi++) {
+      vec2 sp = roENU.xy + rdENU.xy * min(tCur, 300.0);
+      float whi = uwSurfaceWave(sp, u_time, 0.6).x;
+      tCur = max((effDepth + whi) / rdENU.z, 0.08);
+    }
+    tSurf = tCur;
+    if (tSurf < dist) {
+      hitWaterSurface = true;
+    }
+  }
+
+  float rayLen = min(hitWaterSurface ? tSurf : dist, 260.0);
+  rayLen = mix(rayLen, wetPath, shoreline);
+  // 首次出水命中浪底时，相机的连续水程精确等于亚毫米二分求得的 tSurf，避免远方二次穿波导致水平条带。
+  if (hitWaterSurface && firstExit < dist) rayLen = min(tSurf, 260.0);
+  // demo snorkelLight 同构：太阳方向向天顶收拢的水下主光向
+  vec3 light = normalize(vec3(sunENU.x * 0.76, sunENU.y * 0.66, 0.71 + sunENU.z * 0.28));
+  vec3 kExt = uwKExt();
+  // 让轮廓按波长和水程先后消失，避免固定距离上整片草床一起截断。
+  vec3 transmittance = exp(-kExt * rayLen);
+  vec3 scatter = uwInScatter(rdENU, rayLen, sunENU) * u_murk;
+
+  // 轻微体积浓淡起伏，增加深海空间呼吸感
+  vec3 volPt = rdENU * min(rayLen * 0.45, 65.0) + vec3(u_time * 0.05, -u_time * 0.03, u_time * 0.04);
+  float volMod = mix(0.92, 1.08, uwNoise2(volPt.xy * 0.85 + volPt.z * 0.45));
+
+  vec3 baseCol = origTex.rgb;
+  float surfaceShare = 0.0;
+  if (hitWaterSurface) {
+    // 任意水下深度仰视斯涅尔窗时，只要水面外存在真实场景几何（船体/围堤/建筑等），
+    // 都允许其透过斯涅尔窗显影（而不仅限于 -1.5m 以上浅水带）。
+    float objectThrough = (dist < 5.0e4 && dist > tSurf + 0.05) ? 1.0 : 0.0;
+    vec3 objSample = origTex.rgb;
+    if (objectThrough > 0.5) {
+      vec2 pHit = roENU.xy + rdENU.xy * tSurf;
+      vec2 wSlope = uwSurfaceWave(pHit, u_time, 0.4).yz;
+      vec3 eyeSlp = czm_viewRotation * (u_eastWC * wSlope.x + u_northWC * wSlope.y);
+      vec2 refrObjUV = clamp(colorUV + clamp(eyeSlp.xy, -0.35, 0.35) * 0.022, 0.002, 0.998);
+      if (uwSceneDistance(refrObjUV) > tSurf + 0.05 && uwSceneDistance(refrObjUV) < 5.0e4) {
+        objSample = texture(colorTexture, refrObjUV).rgb;
+      }
+    }
+    surfaceShare = underSideBlend;
+    vec3 surfCol = uwWaterUnderside(rdENU, roENU, sunENU, tSurf, u_time, objSample, objectThrough);
+    baseCol = mix(origTex.rgb, surfCol, underSideBlend);
+  } else if (dist < 5.0e4 && (shoreline == 0.0 || uwSurfaceClearance(rdENU, dist) < 0.0)) {
+    // 海底乘性锐焦散增益（demo sunlight() 语义：聚焦网压暗砂面基色而非加白）
+    baseCol *= uwSeabedCausticsGain(roENU, rdENU, sunENU, dist, effDepth, u_time);
+  }
+
+  // 主水体合成：demo medium() 语义 mix(deepBlue, lit, trans)，体积散射在 mix 之外加法
+  //（scatter 进 mix 会被透射率一起衰减＝俯视角水柱死黑、murk 死参数）
+  vec3 deep = uwDeepBlue(rdENU, light);
+  // 浅层的漫射天光也能从侧向看到；其贡献通过透射率混合，随水程逐渐显现。
+  deep += vec3(0.009, 0.069, 0.092) * exp(-0.055 * u_depth)
+        * smoothstep(-0.06, 0.30, sunENU.z) * smoothstep(-0.85, 0.12, rdENU.z);
+  vec3 body = mix(deep, baseCol, transmittance) + scatter * volMod;
+
+  // 朝上方向的微弱天光环境底（避免深水背光死黑；俯视角 rdENU.z<0 自动为零）
+  body += deep * max(rdENU.z, 0.0) * 0.12 * u_murk;
+
+  // 体积阳光光柱（仰视斯涅尔窗与平视海底均可见）
+  body += uwLightShafts(roENU, rdENU, sunENU, rayLen, u_time);
+
+  // 3D 视差悬浮微粒（深度遮挡由 rayLen 控制）
+  body += uwParticles3D(roENU, rdENU, rayLen, u_time);
+
+  // 极浅水下轻微折射波动（< 12m）
+  float shallow = 1.0 - smoothstep(1.0, 14.0, effDepth);
+  float shim = sin(uv.y * 42.0 + u_time * 1.1 + sin(uv.x * 9.0 + u_time * 0.6) * 1.2);
+  body *= 1.0 + shim * 0.012 * shallow;
+
+  // 柔和暗角增强沉浸感（阶段七：全浸水时加强到 0.50，半入水过渡带维持 0.34）
+  vec2 q = uv - 0.5;
+  float vig = mix(0.34, 0.50, fullSub);
+  body *= 1.0 - vig * dot(q, q);
+
+  // 曝光 + 柔和胶片色调映射（防止斯涅尔窗太阳中心硬截断并保留海底青绿高光层次）
+  body *= u_exposure;
+  body = (body * (2.51 * body + 0.03)) / (body * (2.43 * body + 0.59) + 0.14);
+  if (!hitWaterSurface) {
+    body = uwFarDisplay(body, rayLen, sunENU.z);
+  } else {
+    float surfTrans = clamp(max(transmittance.g, transmittance.b), 0.0, 1.0);
+    float surfVis = surfaceShare * smoothstep(0.003, 0.22, surfTrans);
+    body = uwSurfaceDisplay(body, surfVis, sunENU.z, rayLen);
+  }
+
+  // 8bit 去色带抖动
+  float dith = uwIgn(gl_FragCoord.xy + fract(u_time) * 37.0) - 0.5;
+  body = clamp(body + dith / 255.0, 0.0, 1.0);
+
+  // 弯液面水线合成：水上保持原景、水下呈现完整光学水体，交界处下缘微暗折射带 + 上缘液态亮边
+  vec3 finalRgb = mix(origTex.rgb, body, subMask);
+  finalRgb *= 1.0 - meniscusShade * 0.28;
+  finalRgb += vec3(0.46, 0.86, 0.96) * meniscus * 0.46;
+  // 过渡带的露气一侧仍挂镜头水珠（加性亮珠；水线纯上侧走上面的早退分支）
+  finalRgb += drops.rgb * dropVis;
+
+  out_FragColor = vec4(finalRgb, origTex.a);
+}
+`;
+
+/** 滩面场景高程查询（已乘纵向放大）；null＝该点滩面未就绪。 */
+export type BedElevAt = (lon: number, lat: number) => number | null;
+
+/** 天空环境贴图提供器（用于水下斯涅尔窗折射实时天空与云层）。 */
+export type SkyEnvGetter = () => SkyEnvironmentSource | undefined;
+
+/** 与水面网格同源的波场快照：同一张法线纹理、同一个波场时钟与焦点。 */
+export interface SurfaceWaveSource {
+  /** 网格正在采样的法线纹理（fft.texOut；烘焙降级时 refreshBaked 写进同一张，永不换绑）。 */
+  tex: unknown | null;
+  /** 低通后实空间高度纹理（fft.texH）：顶点位移与窗缘求根共用；无 FFT 句柄时随源为 null。 */
+  texH: unknown | null;
+  tile: number;
+  fftOn: number;
+  /** 谱顶点位移门控（0/1，与网格材质 u_fftDisp 同值）。 */
+  fftDisp: number;
+  time: number;
+  scale: number;
+  focusX: number;
+  focusY: number;
+}
+export type WaveSourceGetter = () => SurfaceWaveSource | null;
+
+/** 水下光学可调参数（水抽屉「水下」组 + __hs.underwaterFx 共用同一份口径）。 */
+export interface UnderwaterTunables {
+  /** σ 总倍率＝能见度旋钮，越大越浑（0.45＝近岸清澈碧水） */
+  abs: number;
+  /** 内散射强度倍数：水体自发光亮度 */
+  murk: number;
+  /** 收尾曝光 */
+  exposure: number;
+  /** 光柱强度，0＝关 */
+  shafts: number;
+  /** 海底焦散增益强度：0＝关，1＝demo 全量锐焦散网 */
+  caustics: number;
+  /** 悬浮颗粒强度 */
+  snow: number;
+  /** 水体色：开洋蔚蓝 → 近岸碧青 → 河口浑水 */
+  tint: [number, number, number];
+  /** 镜头水滴强度：破水瞬间露气半屏挂珠+飞溅微滴，0＝关。默认 0。 */
+  lensDrops: number;
+  /** 水线画面抬升（米）：相机保持贴水面，只把水上/水下分界线往上推＝破水构图。默认 0＝居中。 */
+  lineShift: number;
+  /** 水→空折射率（默认 1.333＝物理 48.6° 斯涅尔窗；调小可撑大仰视天窗开度）。 */
+  eta: number;
+  /** 水下仰视浪底波纹强度倍率（默认 1.0）。 */
+  surfaceRipple: number;
+  /** 斯涅尔窗内折射天空亮度倍率（默认 1.18）。 */
+  skyGain: number;
+  /** 斯涅尔窗外全内反射波纹对比度（默认 1.0）。 */
+  tirContrast: number;
+}
+
+/**
+ * 创建水下后处理阶段与相机水下碰撞护栏。
+ * 返回调参 API（getParams/setParams/isUnderwater/getUnderwaterFactor）及清理函数 dispose。
+ *
+ * @param viewer     Cesium Viewer 实例
+ * @param isSeaOn    水面图层是否开启
+ * @param waterZ     实时水面高程（场景米）
+ * @param bedElevAt  滩面高程查询函数（用于水下相机防穿地）
+ * @param getSkyEnv  可选的天空半球环境图读取函数（用于斯涅尔窗折射）
+ */
+export function addUnderwaterFX(
+  viewer: Cesium.Viewer,
+  isSeaOn: () => boolean,
+  waterZ: () => number,
+  bedElevAt?: BedElevAt,
+  getSkyEnv?: SkyEnvGetter,
+  getWave?: WaveSourceGetter,
+  site?: { lon: number; lat: number },
+  bounds?: { west: number; east: number; south: number; north: number },
+  getReflectionBed?: () => { tex: unknown; rect: Cesium.Cartesian4; range: Cesium.Cartesian2; scale: number } | null,
+  getShaftOccluder?: () => Cesium.Matrix4 | null,
+) {
+  if (!site) throw new Error("addUnderwaterFX 需要站点经纬度");
+  if (!bounds) throw new Error("addUnderwaterFX 需要水下边界");
+  const scene = viewer.scene;
+  const sitePos = Cesium.Cartesian3.fromDegrees(site.lon, site.lat, 0.0, Cesium.Ellipsoid.WGS84, new Cesium.Cartesian3());
+  const upWC = Cesium.Cartesian3.normalize(sitePos, new Cesium.Cartesian3());
+  const zAxis = new Cesium.Cartesian3(0, 0, 1);
+  const eastWC = Cesium.Cartesian3.normalize(Cesium.Cartesian3.cross(zAxis, upWC, new Cesium.Cartesian3()), new Cesium.Cartesian3());
+  const northWC = Cesium.Cartesian3.normalize(Cesium.Cartesian3.cross(upWC, eastWC, new Cesium.Cartesian3()), new Cesium.Cartesian3());
+
+  const defaultTexture = (scene as unknown as { context?: { defaultTexture?: unknown } }).context?.defaultTexture;
+  let reflectionBed: ReturnType<NonNullable<typeof getReflectionBed>> = null;
+  const shadowEye = new Cesium.Cartesian3();
+  const shadowBasis = Cesium.Matrix3.clone(Cesium.Matrix3.IDENTITY);
+  let shadowActive = 0;
+
+  // 默认值对标清澈透亮近岸海域观感（更高水下能见度、浅水碧青焦散 + 深处蔚蓝水体 + 明亮斯涅尔窗），
+  // 所有数值落在水抽屉滑杆范围内，用户可随时向浑水或极清模式微调。
+  const P: UnderwaterTunables = {
+    abs: 0.30,
+    murk: 0.60,
+    exposure: 1.18,
+    shafts: 4.0,
+    caustics: 1,
+    snow: 0.72,
+    tint: [0.04, 0.42, 0.66],
+    lensDrops: 0,
+    lineShift: 0,
+    eta: 1.333,
+    surfaceRipple: 1.0,
+    skyGain: 1.18,
+    tirContrast: 1.0,
+  };
+  let tintVec = new Cesium.Cartesian3(P.tint[0], P.tint[1], P.tint[2]);
+
+  /** 检查实时天空环境贴图是否有效且未被释放，避免向 WebGL 绑定已销毁纹理。 */
+  const resolveSkyEnvTexture = () => {
+    const env = getSkyEnv?.();
+    const tex = env?.ready ? (env.texture as { isDestroyed?: () => boolean } | undefined) : undefined;
+    if (tex && !tex.isDestroyed?.()) return tex;
+    return defaultTexture;
+  };
+
+  // —— 同源波场坐标换算（2026-12-05）——
+  // 网格片元的 p 帧 = waterMeters 平面米（原点 WATER_RECT 西南角）；本 shader 只有站点 ENU 米。
+  // p = u_waveOrigin + pEnu * u_waveSxy：origin＝站点的平面米，sxy＝两套米制的轴向比例
+  //（经向：水面坐标用中心纬度换算的米/度，站点 ENU 用站点纬度，两者比例计入 u_waveSxy；纬向：110540 / 真实子午米≈110874）。
+  const waveOriginPlanar = waterMeters(site.lon, site.lat);
+  const meridPerDeg = 111132.954 - 559.822 * Math.cos((2 * site.lat * Math.PI) / 180);
+  const waveOrigin = new Cesium.Cartesian2(waveOriginPlanar[0], waveOriginPlanar[1]);
+  const waveSxy = new Cesium.Cartesian2(waterMetersPerDegLon() / metersPerDegLon(site.lat), M_PER_DEG_LAT / meridPerDeg);
+  /** 水面网格正在采样的同一张法线纹理（fft.texOut，稳定不换绑）；无网格源时落程序化回退。 */
+  const resolveWaveTex = () => {
+    const src = getWave?.();
+    const tex = src?.tex as { isDestroyed?: () => boolean } | undefined | null;
+    return src && tex && !tex.isDestroyed?.() ? src : null;
+  };
+  /** 焦散光场（阶段六）：在 stage 之后创建，uniform getter 通过闭包引用。 */
+  let causticField: ReturnType<typeof attachCausticField> = null;
+  // 太阳方向 ENU（与 skySystem 同源 Simon1994）；scratch 复用避免每帧分配。
+  const sunScratch = new Cesium.Cartesian3();
+  const sunMat = new Cesium.Matrix3();
+  const sunFixed = new Cesium.Cartesian3();
+  const sunENU = new Cesium.Cartesian3();
+  const getSunENU = () => {
+    const time = viewer.clock.currentTime;
+    const sunPos = Cesium.Simon1994PlanetaryPositions.computeSunPositionInEarthInertialFrame(time, sunScratch);
+    const rot = Cesium.Transforms.computeTemeToPseudoFixedMatrix(time, sunMat);
+    Cesium.Matrix3.multiplyByVector(rot, sunPos, sunFixed);
+    Cesium.Cartesian3.normalize(sunFixed, sunFixed);
+    sunENU.x = Cesium.Cartesian3.dot(sunFixed, eastWC);
+    sunENU.y = Cesium.Cartesian3.dot(sunFixed, northWC);
+    sunENU.z = Cesium.Cartesian3.dot(sunFixed, upWC);
+    return sunENU;
+  };
+
+  /** 水下镜头必须读取已经画好天空的场景色，否则天空会在湿像素上补画地平线。 */
+  const appendStage = () => scene.postProcessStages.add(
+    new Cesium.PostProcessStage({
+      fragmentShader: UNDERWATER_SOURCE,
+      uniforms: {
+        u_time: 0,
+        u_depth: 0,
+        u_camRelZ: 10,
+        u_uwFactor: 0,
+        u_murk: () => P.murk,
+        u_shafts: () => P.shafts,
+        u_shadowActive: () => shadowActive,
+        u_shadowEye: () => shadowEye,
+        u_worldToShadow: () => shadowBasis,
+        u_abs: () => P.abs,
+        u_causticsAmt: () => P.caustics,
+        u_caustics: () => (causticField ? (causticField.texture as unknown) : defaultTexture),
+        u_causticsOn: () => (causticField && causticField.ready ? 1.0 : 0.0),
+        u_tint: () => tintVec,
+        u_eta: () => P.eta,
+        u_surfaceRipple: () => P.surfaceRipple,
+        u_skyGain: () => P.skyGain,
+        u_tirContrast: () => P.tirContrast,
+        u_exposure: () => P.exposure,
+        u_snow: () => P.snow,
+        u_cameraWaterXY: new Cesium.Cartesian2(),
+        u_reflectBed: () => reflectionBed?.tex ?? defaultTexture,
+        u_bedRect: () => reflectionBed?.rect ?? Cesium.Cartesian4.ZERO,
+        u_bedRange: () => reflectionBed?.range ?? Cesium.Cartesian2.ZERO,
+        u_bedScale: () => reflectionBed?.scale ?? 0,
+        u_lensDrops: () => P.lensDrops,
+        u_lineShift: () => P.lineShift,
+        u_seaZ: waterZ,
+        u_upWC: upWC,
+        u_eastWC: eastWC,
+        u_northWC: northWC,
+        u_origin: sitePos,
+        u_skyEnv: resolveSkyEnvTexture,
+        u_skyEnvOn: () => (resolveSkyEnvTexture() !== defaultTexture ? 1.0 : 0.0),
+        // 同源波场：与水面网格共用纹理/时钟/焦点；拿不到源时 u_hasWave=0 走程序化回退。
+        u_nm: () => (resolveWaveTex()?.tex as unknown) ?? defaultTexture,
+        u_texH: () => (resolveWaveTex()?.texH as unknown) ?? defaultTexture,
+        u_fftDisp: () => resolveWaveTex()?.fftDisp ?? 0,
+        u_hasWave: () => (resolveWaveTex() ? 1.0 : 0.0),
+        u_fftOn: () => resolveWaveTex()?.fftOn ?? 0,
+        u_normalTile: () => resolveWaveTex()?.tile ?? 512,
+        u_waveTime: () => resolveWaveTex()?.time ?? 0,
+        u_waveScale: () => resolveWaveTex()?.scale ?? 1,
+        u_waveOrigin: waveOrigin,
+        u_waveSxy: waveSxy,
+        u_waveFocus: () => {
+          const s = resolveWaveTex();
+          return s ? new Cesium.Cartesian2(s.focusX, s.focusY) : waveOrigin;
+        },
+      },
+    }),
+  );
+  const lens = followBackground(
+    () => {
+      const stages = scene.postProcessStages;
+      for (let i = 0; i < stages.length; i++) {
+        const candidate = stages.get(i);
+        if (candidate.name === "dredge3d_sky") return candidate;
+      }
+      return undefined;
+    },
+    appendStage,
+    stage => scene.postProcessStages.remove(stage),
+  );
+  lens.current.enabled = false;
+
+  /** 正式调参 API：水抽屉经 water.ts 门面调用，旧控制台名全部保留。 */
+  const api = {
+    getParams: (): UnderwaterTunables => ({ ...P, tint: [...P.tint] as [number, number, number] }),
+    setParams(patch: Partial<UnderwaterTunables>) {
+      Object.assign(P, patch);
+      if (patch.tint) tintVec = new Cesium.Cartesian3(P.tint[0], P.tint[1], P.tint[2]);
+    },
+    isUnderwater: () => isUnderwater(),
+    getUnderwaterFactor: () => getUnderwaterFactor(),
+  };
+  debugHook("underwaterFx", {
+    ...api,
+    /** 调浑浊度：1＝标准内散射强度，越小越通透。 */
+    setMurk: (v: number) => api.setParams({ murk: v }),
+    get murk() { return P.murk; },
+    /** 光柱强度：0＝关。 */
+    setRayStrength: (v: number) => api.setParams({ shafts: v }),
+    get rayStrength() { return P.shafts; },
+    /** 水体档位：abs＝系数倍率（越小越清），tint＝水体色。 */
+    setWater: (abs: number, tint: [number, number, number]) => api.setParams({ abs, tint }),
+    /** 悬浮颗粒强度。 */
+    setSnow: (v: number) => api.setParams({ snow: v }),
+    /** 收尾曝光。 */
+    setExposure: (v: number) => api.setParams({ exposure: v }),
+    get exposure() { return P.exposure; },
+    get stage() { return lens.current; },
+  });
+
+  const t0 = performance.now();
+  // 启动空闲后执行 1 帧无感预热（u_camRelZ=10 走纯水上早退分支，画面 100% 无变化），
+  // 提前触发 ANGLE/D3D11 编译缓存水下着色器与焦散管线，消除首次点「水下」时的 1 秒+ 冻屏。
+  let warmupStage: Cesium.PostProcessStage | Cesium.PostProcessStageComposite | null = null;
+  let warmupPending = false;
+  let warmupTimer: ReturnType<typeof setTimeout> | null = setTimeout(() => {
+    warmupTimer = null;
+    if (!lens.current.enabled) warmupPending = true;
+  }, 800);
+  const off = scene.preRender.addEventListener(() => {
+    lens.sync();
+    const stage = lens.current;
+    const carto = viewer.camera.positionCartographic;
+    let h = carto.height;
+    const d = waterZ();
+    const seaOn = isSeaOn();
+    const on = seaOn && h < d - 0.15;
+    updateUnderwaterState(h, seaOn ? d : null);
+    const uwFactor = getUnderwaterFactor();
+
+    // 水下相机三向限位：防止钻进自绘滩面以下或漂出作业带外
+    if (on) {
+      const lon = Math.min(Math.max(Cesium.Math.toDegrees(carto.longitude), bounds.west), bounds.east);
+      const lat = Math.min(Math.max(Cesium.Math.toDegrees(carto.latitude), bounds.south), bounds.north);
+      const rawLon = Cesium.Math.toDegrees(carto.longitude);
+      const rawLat = Cesium.Math.toDegrees(carto.latitude);
+      const bed = bedElevAt ? bedElevAt(lon, lat) : null;
+      const bedClamp = bed !== null && h < bed + 0.8;
+      if (bedClamp) h = bed + 0.8;
+      if (bedClamp || lon !== rawLon || lat !== rawLat) {
+        viewer.camera.position = Cesium.Cartesian3.fromDegrees(lon, lat, h);
+      }
+    }
+
+    const active = seaOn && (isUnderwaterStageActive(h, d) || uwFactor > 0.001);
+    const runWarmup = !active && warmupPending && warmupStage !== stage;
+    if (runWarmup) {
+      warmupPending = false;
+      warmupStage = stage;
+      stage.uniforms.u_camRelZ = 10;
+      stage.uniforms.u_depth = 0;
+      stage.uniforms.u_uwFactor = 0;
+    }
+    stage.enabled = active || runWarmup;
+    if (active) {
+      warmupStage = stage;
+      reflectionBed = getReflectionBed?.() ?? null;
+      const hull = getShaftOccluder?.();
+      shadowActive = hull ? 1 : 0;
+      if (hull) {
+        // 相机平移在 CPU 双精度下完成，GPU 只转换短距离的光线向量。
+        Cesium.Matrix4.multiplyByPoint(hull, viewer.camera.positionWC, shadowEye);
+        Cesium.Matrix4.getMatrix3(hull, shadowBasis);
+      }
+      const [x, y] = waterMeters(Cesium.Math.toDegrees(viewer.camera.positionCartographic.longitude),
+        Cesium.Math.toDegrees(viewer.camera.positionCartographic.latitude));
+      Cesium.Cartesian2.fromElements(x, y, stage.uniforms.u_cameraWaterXY);
+      stage.uniforms.u_time = (performance.now() - t0) * 0.001;
+      stage.uniforms.u_camRelZ = h - d;
+      stage.uniforms.u_depth = Math.max(Math.min(d - h, 300), 0);
+      stage.uniforms.u_uwFactor = uwFactor;
+    }
+  });
+
+  // 阶段六：焦散光场 pass（注册在 stage 更新监听之后，getActive 读到本帧 stage.enabled）。
+  causticField = attachCausticField(scene, {
+    getActive: () => lens.current.enabled,
+    getTime: () => resolveWaveTex()?.time ?? 0,
+    getSunENU,
+  });
+
+  return {
+    ...api,
+    /** 卸载水下后处理阶段并移除监听与调试挂钩。 */
+    dispose() {
+      if (warmupTimer !== null) {
+        clearTimeout(warmupTimer);
+        warmupTimer = null;
+      }
+      debugRelease("underwaterFx");
+      off();
+      causticField?.dispose();
+      lens.dispose();
+    },
+  };
+}

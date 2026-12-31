@@ -1,0 +1,404 @@
+{
+  "projectId": "dredge3d-demo",
+  "assetBase": "/",
+  "brand": {
+    "top": "DREDGE3D",
+    "navActive": "",
+    "font": ""
+  },
+  "site": {
+    "name": "Dredge3D 示例海域",
+    "center": {
+      "lon": 134.2,
+      "lat": 18.6
+    },
+    "origin": {
+      "lon": 134.2,
+      "lat": 18.6,
+      "height": 0
+    },
+    "bounds": {
+      "west": 133.062619,
+      "east": 135.337381,
+      "south": 17.604885,
+      "north": 19.595115
+    }
+  },
+  "demo": {
+    "date": "2026-04-20",
+    "hourLocal": 8.8
+  },
+  "defaultView": "sea",
+  "cameras": {
+    "delta": {
+      "destination": [
+        134.047743,
+        18.608603,
+        58837
+      ],
+      "heading": 45.4,
+      "pitch": -89.7,
+      "roll": 0
+    },
+    "home": {
+      "destination": [
+        133.882671,
+        18.370002,
+        15057
+      ],
+      "heading": 55.6,
+      "pitch": -21.3,
+      "roll": 0
+    },
+    "sea": {
+      "destination": [
+        134.201536,
+        18.523602,
+        45
+      ],
+      "heading": 31.1,
+      "pitch": -2.7,
+      "roll": 0
+    },
+    "dike": {
+      "destination": [
+        134.182409,
+        18.548399,
+        20
+      ],
+      "heading": 118.1,
+      "pitch": -0.7,
+      "roll": 0
+    },
+    "pipe": {
+      "destination": [
+        134.204777,
+        18.535598,
+        42
+      ],
+      "heading": -177.5,
+      "pitch": -18.7,
+      "roll": 0
+    },
+    "h3": {
+      "destination": [
+        134.134961,
+        18.541804,
+        1630
+      ],
+      "heading": 72.3,
+      "pitch": -13.7,
+      "roll": 0
+    },
+    "fill": {
+      "destination": [
+        134.204872,
+        18.595504,
+        1430
+      ],
+      "heading": -176.6,
+      "pitch": -17.5,
+      "roll": 0
+    },
+    "sub": {
+      "destination": [
+        134.201355,
+        18.5186,
+        -3
+      ],
+      "heading": -23.6,
+      "pitch": 42,
+      "roll": 0
+    },
+    "uwTerrain": {
+      "destination": [
+        134.116895,
+        18.5777,
+        -4
+      ],
+      "heading": 225,
+      "pitch": -16,
+      "roll": 0
+    },
+    "waterline": {
+      "destination": [
+        134.201355,
+        18.5185,
+        0
+      ],
+      "heading": -40,
+      "pitch": 0,
+      "roll": 0
+    },
+    "ship": {
+      "destination": [
+        134.200815,
+        18.516103,
+        70
+      ],
+      "heading": 6,
+      "pitch": -12.6,
+      "roll": 0
+    },
+    "t1": {
+      "destination": [
+        134.272167,
+        18.65,
+        170000
+      ],
+      "heading": 0,
+      "pitch": -89.5,
+      "roll": 0
+    },
+    "mountain": {
+      "destination": [
+        119.583,
+        26.138,
+        265
+      ],
+      "heading": 238,
+      "pitch": -9.5,
+      "roll": 0
+    },
+    "beach": {
+      "destination": [
+        120.259,
+        35.9595,
+        95
+      ],
+      "heading": 247,
+      "pitch": -11.5,
+      "roll": 0
+    },
+    "coast": {
+      "destination": [
+        120.702301,
+        36.132441,
+        361.6
+      ],
+      "heading": 239.4172,
+      "pitch": -7.0997,
+      "roll": 0.0023
+    },
+    "offshore": {
+      "destination": [
+        120.82,
+        36.04,
+        38
+      ],
+      "heading": 125,
+      "pitch": -4.2,
+      "roll": 0
+    }
+  },
+  "viewLayers": {},
+  "viewNames": {
+    "delta": "俯视",
+    "home": "全景",
+    "h3": "分区",
+    "dike": "围堤",
+    "fill": "吹填",
+    "sea": "海面",
+    "pipe": "管线",
+    "ship": "船舶",
+    "sub": "水下",
+    "uwTerrain": "海底",
+    "waterline": "水线",
+    "t1": "总览",
+    "mountain": "山区",
+    "beach": "沙滩",
+    "coast": "海边",
+    "offshore": "海上"
+  },
+  "viewDescriptions": {
+    "delta": "近垂直俯瞰，全场范围平铺入画",
+    "home": "西南侧 15km 中空斜俯视，工程围区整体可见",
+    "h3": "低空斜看分区范围",
+    "dike": "低机位平视围堤",
+    "pipe": "高空斜望吹砂口与管线",
+    "fill": "北侧 1.4km 南望作业面",
+    "sea": "东南海面掠射，远水接天：典型水上视角",
+    "sub": "作业船侧下方：潜入水下仰看船底与光柱",
+    "uwTerrain": "坑缘浅滩俯拍：海草、台地与光柱：典型水下视角",
+    "waterline": "贴水面平视的破水一瞬：水上水下的分界",
+    "ship": "外海锚位俯看作业船",
+    "t1": "高空对视全域，看清围区与海域的相对位置",
+    "mountain": "闽江长门峡谷：两岸群山夹江与蜿蜒动态河面",
+    "beach": "青岛金沙滩：宽阔弧形金色沙滩、海滨岸线与动态碧海",
+    "coast": "太清湾近海低空：动态海浪、蜿蜒海岸线与临海山崖",
+    "offshore": "黄海外海低空掠射：开阔动态海面与远水接天"
+  },
+  "deepChannel": [
+    [
+      134.124175,
+      18.554768
+    ],
+    [
+      134.143131,
+      18.567994
+    ],
+    [
+      134.162087,
+      18.578406
+    ],
+    [
+      134.181044,
+      18.587326
+    ],
+    [
+      134.2,
+      18.598245
+    ],
+    [
+      134.218956,
+      18.611733
+    ],
+    [
+      134.237913,
+      18.624606
+    ],
+    [
+      134.256869,
+      18.634558
+    ],
+    [
+      134.275825,
+      18.643586
+    ]
+  ],
+  "underwaterBounds": {
+    "west": 133.915655,
+    "east": 134.484345,
+    "south": 18.328605,
+    "north": 18.871395
+  },
+  "waveFocus": {
+    "lon": 134.22707,
+    "lat": 18.520002
+  },
+  "flow": {
+    "bounds": {
+      "west": 134.152609,
+      "east": 134.247391,
+      "south": 18.554768,
+      "north": 18.645232
+    },
+    "vortices": [
+      {
+        "lon": 134.176305,
+        "lat": 18.616284,
+        "r": 1500,
+        "s": 1.2
+      },
+      {
+        "lon": 134.220852,
+        "lat": 18.591858,
+        "r": 1800,
+        "s": -1
+      },
+      {
+        "lon": 134.203791,
+        "lat": 18.623521,
+        "r": 1200,
+        "s": 0.9
+      }
+    ],
+    "samplePoint": {
+      "lon": 134.2,
+      "lat": 18.6
+    },
+    "phasePoint": {
+      "lon": 134.171566,
+      "lat": 18.61357
+    },
+    "particleFallback": {
+      "lon": 134.166826,
+      "lat": 18.58643
+    },
+    "dikeSplitLon": 134.2
+  },
+  "seagrassCenters": [
+    {
+      "lon": 134.201232,
+      "lat": 18.518808
+    },
+    {
+      "lon": 134.116118,
+      "lat": 18.577022
+    }
+  ],
+  "fallbackFloorRef": {
+    "lon": 134.124175,
+    "lat": 18.572861
+  },
+  "basemap": {
+    "bounds": {
+      "west": 133.88722,
+      "east": 134.51278,
+      "south": 18.337651,
+      "north": 18.862348
+    },
+    "localTilesBase": "",
+    "localTilesBounds": {
+      "west": 133.915655,
+      "east": 134.484345,
+      "south": 18.364791,
+      "north": 18.835209
+    }
+  },
+  "terrainJson": "",
+  "tour": [
+    {
+      "title": "示例海域总览",
+      "note": "合成示例场景：围区、分区与吹填范围",
+      "destination": [
+        133.882671,
+        18.370002,
+        15057
+      ],
+      "heading": 55.6,
+      "pitch": -21.3,
+      "roll": 0,
+      "duration": 7
+    },
+    {
+      "title": "吹填作业面",
+      "note": "砂面从海底滩面抬升，颜色按高程着色",
+      "destination": [
+        134.204872,
+        18.595504,
+        1430
+      ],
+      "heading": -176.6,
+      "pitch": -17.5,
+      "roll": 0,
+      "duration": 7
+    },
+    {
+      "title": "水下视角",
+      "note": "潜入水下：水体、光柱与砂面",
+      "destination": [
+        134.201355,
+        18.5186,
+        -3
+      ],
+      "heading": -23.6,
+      "pitch": 42,
+      "roll": 0,
+      "duration": 8
+    },
+    {
+      "title": "回到总览",
+      "note": "围区、堤线与吹填区在同一空间里对齐",
+      "destination": [
+        133.882671,
+        18.370002,
+        15057
+      ],
+      "heading": 55.6,
+      "pitch": -21.3,
+      "roll": 0,
+      "duration": 7
+    }
+  ]
+}
