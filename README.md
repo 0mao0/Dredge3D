@@ -9,15 +9,61 @@
 
 本仓库开源 **引擎核心 `@dredge3d/engine`** 与 **可视化调试示例 `apps/demo`**。欢迎社区一起打磨三维渲染效果、提交 Issue 与 Pull Request。
 
-![Dredge3D 海面与作业船渲染实拍](docs/images/hero.png)
+![Dredge3D 夕阳海面与大气散射实拍](docs/images/hero.jpg)
+
+## 效果展示（引擎实机渲染截图）
+
+<table>
+  <tr>
+    <td width="50%">
+      <img src="docs/images/sunset-vessel.jpg" alt="夕阳余晖与工程作业船" width="100%" />
+      <p align="center"><sub><b>夕阳余晖与作业船</b>：暖色散射云与海面天空反射</sub></p>
+    </td>
+    <td width="50%">
+      <img src="docs/images/vessel-waterline.jpg" alt="贴水线近景看船舶细节" width="100%" />
+      <p align="center"><sub><b>贴水线近景</b>：海工着色与船体水线接触细节</sub></p>
+    </td>
+  </tr>
+  <tr>
+    <td width="50%">
+      <img src="docs/images/underwater-seabed.jpg" alt="水下焦散、光柱与本土水草礁石" width="100%" />
+      <p align="center"><sub><b>水下浅海生态</b>：沙面焦散、本土沉水草/礁石与光柱</sub></p>
+    </td>
+    <td width="50%">
+      <img src="docs/images/underwater-snells.jpg" alt="水下仰视斯涅尔窗与云层折射" width="100%" />
+      <p align="center"><sub><b>水下仰视</b>：斯涅尔窗、云层折射与水底光柱</sub></p>
+    </td>
+  </tr>
+  <tr>
+    <td width="50%">
+      <img src="docs/images/hainan-blue.jpg" alt="海岸预设：海南天蓝海砂" width="100%" />
+      <p align="center"><sub><b>海岸预设 · 海南</b>：天蓝清水、小浪与洁净细砂岸线</sub></p>
+    </td>
+    <td width="50%">
+      <img src="docs/images/chongming-silt.jpg" alt="海岸预设：崇明泥沙大浪" width="100%" />
+      <p align="center"><sub><b>海岸预设 · 崇明</b>：黄蓝泥沙浑浊水体与大浪</sub></p>
+    </td>
+  </tr>
+  <tr>
+    <td width="50%">
+      <img src="docs/images/mountain-terrain.jpg" alt="真实地形与峡谷水系融合" width="100%" />
+      <p align="center"><sub><b>真实 3D 地形融合</b>：峡谷山地与动态水系衔接</sub></p>
+    </td>
+    <td width="50%">
+      <img src="docs/images/daylight-ocean.jpg" alt="日间大气散射与开阔海面" width="100%" />
+      <p align="center"><sub><b>日间开阔海面</b>：Bruneton 大气散射与 FFT 动态海面</sub></p>
+    </td>
+  </tr>
+</table>
 
 ## 核心特性
 
 - **大气与天空**：大气散射（Bruneton LUT）、体积云与多次散射近似、环境光映射、丁达尔光（God Rays）、昼夜与夕阳联动。
-- **FFT 动态海面**：频谱驱动海浪、法线烘焙与位移、天空/环境反射、泡沫、水深与菲涅尔效应、潮位驱动水位。
-- **水下光学**：吸收与散射、水体浑浊度、焦散（Caustics）、光柱、水下微粒、斯涅尔窗与全内反射、破水镜头水滴效果。
+- **FFT 动态海面**：频谱驱动海浪、法线烘焙与位移、天空/环境反射、泡沫（风生拉丝泡沫与波峰白冠）、水深与菲涅尔效应、潮位驱动水位。
+- **水下光学与水下生态**：吸收与散射、水体浑浊度、焦散（Caustics）、光柱、水下微粒、斯涅尔窗与全内反射、破水镜头水滴；内置沉水草/礁石/近海鱼群生态（入水可见、水上零额外 Draw Call）与**水下专属相机交互**（入水自动接管环视与漫游、防意外冲出海面，出水自动交还）。
+- **海岸泥沙与清水预设**：`COASTAL_SCENE_PRESETS` / `coastalScenePreset` 一键切换「崇明泥沙大浪」与「海南天蓝细砂」风格，联动水色、浪高、水位、水下浑浊度与底质泥沙混合度（`setBedSediment`）。
 - **多源底图与真实地形**：支持 Esri 影像、OpenStreetMap、Carto 暗色、高德影像与自定义 XYZ 模板；支持透明度、亮度、对比度、饱和度、伽马、色相与底色调整；支持 ArcGIS World Elevation 3D 地形。
-- **通用资产图层**：内置 `createAssetLayerFactory` 支持 GLB 模型、3D Tiles 与矢量要素图层，demo 内置作业船模型示例（含显隐开关与专用机位）。
+- **通用资产图层与浮体交互**：内置 `createAssetLayerFactory` 支持 GLB 模型、3D Tiles 与矢量要素图层；GLB 支持可选 `marine: true` 海工浮体模式（随实时水位浮动、水线白沫、接触阴影与波浪倒影交互）。
 - **图层与插件机制**：拓扑排序图层注册表、结构化参数面板 schema、开放的插件接口（含基于 Ed25519 的离线 License 验签工具，便于第三方开发者扩展或分发商业插件）。
 - **纯前端库，项目无关**：`@dredge3d/engine` 不依赖 Vue/React/Node 后端，所有业务数据通过 `EngineRepository` 或 `createEngine` 参数注入。
 
@@ -58,20 +104,22 @@ npm run dev
 
 启动后打开 **http://127.0.0.1:5191**：
 
-![Dredge3D Demo 调试界面](docs/images/demo-ui.png)
+![Dredge3D Demo 调试界面](docs/images/demo-ui.jpg)
 
-- **右侧参数面板**：折叠卡片式实时调节时刻、云层、大气、水上（波浪/水色/泡沫等）、水下光学、底图与底图着色参数；卡头复选框直接控制图层显隐（初始均默认勾选）。「作业船」卡片可切换船舶显隐或一键飞往作业船。
-- **底部视角栏**：一键飞往预设机位，包含示例海域海面/水线/水下/海底、「船舶」专用机位，以及 4 个公开自然景观机位（山区/沙滩/海边/海上，演示公开在线地形与水面融合效果）。
+- **右侧参数面板**：折叠卡片式实时调节时刻、云层、大气、水上（波浪/水色/泡沫等）、水下光学、底图与底图着色参数；卡头复选框直接控制图层显隐（默认视图下底图关闭以保持纯海清净，可手动勾选开启）。「作业船」卡片可切换船舶显隐或一键飞往作业船。
+- **底部视角栏**：一键飞往预设机位——山区、**崇明海边**、**海南海边**（后两者自动联动专属水色/浪高/泥沙预设）、海上、海面、船舶、水线、水下、海底与夕阳（自动联动时刻）。
+- **水下操作**：入水后由水下相机控制器接管——左键环视、右键平移、滚轮推进、W/A/S/D 游动，越过水面自动回到水上相机。
 - **左下角相机面板**：实时显示当前相机经纬度、高度、航向、俯仰、翻滚六参数，点击「复制」直接拷贝 JSON。
 - **左上角 stats.js**：实时显示 FPS 与帧率柱状图（点击面板可切换 FPS / MS 帧耗时），调参时直观观察性能开销。
 
-> **网络说明**：demo 默认使用合成海域与合成潮位数据，**不需要任何后端服务**。卫星影像与全球地形来自公开在线服务（Esri、OSM 等），加载这些在线瓦片需要网络连接；无网络环境下可取消「底图」勾选查看水面与天空效果。
+> **网络说明**：demo 默认使用合成海域与合成潮位数据，**不需要任何后端服务**。卫星影像与全球地形来自公开在线服务（Esri、OSM 等），加载这些在线瓦片需要网络连接；无网络环境下可关闭「底图」查看水面与天空效果。
 
 ## 仓库结构
 
 ```text
 packages/engine     @dredge3d/engine  引擎核心（浏览器 ESM + TypeScript 类型声明）
 apps/demo           @dredge3d/demo    Vite 演示宿主与实时参数调试面板（仅依赖 engine、cesium、stats.js）
+docs/images         本 README 所用的引擎实机渲染截图
 scripts/            dep-scan.mjs      架构边界检查（引擎不得依赖插件/UI/Node 内置模块等）
 .github/workflows   ci.yml            GitHub Actions 持续集成（Node 22 / 24 自动运行全量门禁）
 ```
@@ -94,9 +142,10 @@ npm run verify:visual     # 多机位自动截图与视觉报告（需本机安�
 当前最希望社区一起改进的方向：
 
 1. **海面与水体**：波谱/法线细节、泡沫与海岸线交互、焦散形态、水色预设、水下能见度与散射真实感。
-2. **天空与光照**：体积云形态与光照、大气散射色温、环境反射一致性、夕阳/夜景氛围。
-3. **地形与底图融合**：跨海域/跨地形重锚、水陆交界过渡、不同底图风格下的水体色彩协调。
-4. **性能与画质分档**：移动设备与核显适配、不同 `renderQuality` 档位下的效果与帧率平衡。
+2. **水下生态与交互**：水草/礁石/鱼群分布丰富度、水下相机手感与避障、入水出水过渡体验。
+3. **天空与光照**：体积云形态与光照、大气散射色温、环境反射一致性、夕阳/夜景氛围。
+4. **地形与底图融合**：跨海域/跨地形重锚、水陆交界过渡、不同底图风格下的水体色彩协调。
+5. **性能与画质分档**：移动设备与核显适配、不同 `renderQuality` 档位下的效果与帧率平衡。
 
 提交 Issue / PR 须知：
 

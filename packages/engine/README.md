@@ -11,11 +11,33 @@ Dredge3D 的 Web3D / 3D GIS 可视化引擎核心（基于 CesiumJS 的浏览器
 - **GitHub 仓库与在线调试 Demo**：https://github.com/0mao0/Dredge3D
 - **问题反馈与共建讨论**：https://github.com/0mao0/Dredge3D/issues
 
+## 效果预览（引擎实机渲染）
+
+<table>
+  <tr>
+    <td width="50%">
+      <img src="https://raw.githubusercontent.com/0mao0/Dredge3D/main/docs/images/hero.jpg" alt="夕阳海面与大气散射" width="100%" />
+    </td>
+    <td width="50%">
+      <img src="https://raw.githubusercontent.com/0mao0/Dredge3D/main/docs/images/underwater-seabed.jpg" alt="水下焦散与水草礁石" width="100%" />
+    </td>
+  </tr>
+  <tr>
+    <td width="50%">
+      <img src="https://raw.githubusercontent.com/0mao0/Dredge3D/main/docs/images/hainan-blue.jpg" alt="海岸预设：海南天蓝清水" width="100%" />
+    </td>
+    <td width="50%">
+      <img src="https://raw.githubusercontent.com/0mao0/Dredge3D/main/docs/images/chongming-silt.jpg" alt="海岸预设：崇明泥沙水体" width="100%" />
+    </td>
+  </tr>
+</table>
+
 ## 特性一览
 
 - **大气与天空**：Bruneton LUT 大气散射、体积云与多次散射近似、环境光映射、丁达尔光（God Rays）、昼夜与夕阳时刻联动。
 - **FFT 动态海面**：频谱驱动海浪与法线位移、天空/环境反射、泡沫与水深着色、菲涅尔效应、潮位驱动水位。
-- **水下光学**：水体吸收与浑浊度散射、焦散（Caustics）、光柱、水下微粒、斯涅尔窗与全内反射、破水镜头水滴效果。
+- **水下光学与生态**：水体吸收与浑浊度散射、焦散（Caustics）、光柱、水下微粒、斯涅尔窗与全内反射、破水镜头水滴效果；内置沉水草/礁石/鱼群生态与水下专属相机交互。
+- **海岸预设与沉积底质**：`COASTAL_SCENE_PRESETS` / `coastalScenePreset` 一键联动水色与浪高，`WaterLayer.setBedSediment` 调节泥沙/细砂底质。
 - **多源底图**：Esri 影像、OpenStreetMap、Carto 暗色、高德影像、自定义 XYZ 模板，支持透明度/亮度/对比度/饱和度/伽马/色相与底色调节。
 - **通用资产与插件机制**：支持 GLB 模型、3D Tiles、矢量图层挂载；拓扑排序图层注册表；开放的插件接口（含基于 Ed25519 的离线 License 验签工具，便于第三方扩展或商业插件分发）。
 
