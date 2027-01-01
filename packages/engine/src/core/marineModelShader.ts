@@ -85,9 +85,20 @@ void fragmentMain(FragmentInput fsInput, inout czm_modelMaterial material) {
   vec3 reflCol = mix(seaBounce * 1.25, skyAmb * 1.32, reflUp);
   float specBoost = mix(0.12, 0.78, wetline) * (1.0 - rough * 0.62);
 
-  vec3 envFill = albedo * envIrradiance * (0.30 * material.occlusion)
-               + reflCol * fresnel * specBoost * (0.48 + 0.52 * dayLit);
+  // 增强海面漫反射天光补光与向阳暖色直射微调，确保红/绿/白涂装清晰通透、绝不发黑。
+  vec3 sunFill = vec3(1.0, 0.96, 0.88) * 0.55 * max(dot(nWC, sunWC), 0.0) * dayLit;
+  vec3 envFill = albedo * envIrradiance * (0.42 * material.occlusion)
+               + reflCol * fresnel * specBoost * (0.48 + 0.52 * dayLit)
+               + albedo * sunFill;
   material.emissive += envFill;
+
+  // 5. 水上视角隐藏深水下穿帮：相机在水上时，对深水下钢桩/绞刀架/挂件做合规渐隐并裁除，
+  //    避免不透明材质忽略 alpha 或自带 emissive 透出水体成亮蓝块；相机入水后完整恢复水下结构。
+  if (u_camAboveWater > 0.5 && relH < -2.4) discard;
+  float deepMask = u_camAboveWater * (1.0 - smoothstep(-2.4, -0.45, relH));
+  vec3 deepWaterCol = u_waterColor * 0.45;
+  material.diffuse = mix(material.diffuse, deepWaterCol, deepMask * 0.90);
+  material.emissive *= (1.0 - deepMask * 0.92);
 }
 `;
 
@@ -99,6 +110,7 @@ export interface MarineModelShaderHandle {
     waterColor: readonly [number, number, number],
     timeSec: number,
     anchorWC?: Cesium.Cartesian3,
+    camAboveWater?: boolean,
   ): void;
 }
 
@@ -118,13 +130,14 @@ export function createMarineModelShader(siteOrigin: { lon: number; lat: number }
       u_originWC: { type: Cesium.UniformType.VEC3, value: originWC },
       u_upWC: { type: Cesium.UniformType.VEC3, value: upWC },
       u_waterColor: { type: Cesium.UniformType.VEC3, value: waterColorVec },
+      u_camAboveWater: { type: Cesium.UniformType.FLOAT, value: 1.0 },
     },
     fragmentShaderText: MARINE_MODEL_FRAGMENT_SHADER,
   });
 
   return {
     shader,
-    update(seaZ, waterColor, timeSec, anchorWC) {
+    update(seaZ, waterColor, timeSec, anchorWC, camAboveWater) {
       if (anchorWC) {
         // 将模型当前位置的 0 高程椭球面点与局部天顶设为基准，全球任意经纬度均无曲率误差。
         Cesium.Cartographic.fromCartesian(anchorWC, Cesium.Ellipsoid.WGS84, anchorCarto);
@@ -137,6 +150,7 @@ export function createMarineModelShader(siteOrigin: { lon: number; lat: number }
       shader.setUniform("u_time", timeSec);
       Cesium.Cartesian3.fromElements(waterColor[0], waterColor[1], waterColor[2], waterColorVec);
       shader.setUniform("u_waterColor", waterColorVec);
+      shader.setUniform("u_camAboveWater", camAboveWater === false ? 0.0 : 1.0);
     },
   };
 }

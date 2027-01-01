@@ -1,6 +1,7 @@
 import * as Cesium from "cesium";
 import type { LayerContext } from "../core/context";
 import type { Layer, LayerFactory } from "../core/layer";
+import { createMarineModelShader } from "../core/marineModelShader";
 
 /**
  * Asset layers — project data uploaded by users and stored by the Dredge3D server:
@@ -302,32 +303,112 @@ async function createTilesetLayer(ctx: LayerContext, record: AssetLayerRecord, l
   };
 }
 
-function createGlbLayer(ctx: LayerContext, record: AssetLayerRecord, label: string): Layer {
+/**
+ * 创建 GLB 3D 模型图层。
+ * 使用原生 Cesium.Model 加载；当 params.marine === true 时自动挂载海工着色器
+ * 与 ctx.vessel 浮体接口，驱动水面的吃水白沫、接触阴影与船体倒影。
+ */
+async function createGlbLayer(ctx: LayerContext, record: AssetLayerRecord, label: string): Promise<Layer> {
   const url = typeof record.source?.url === "string" ? record.source.url : undefined;
   if (!url) throw new Error(`GLB 图层 "${label}" 缺少 source.url`);
   const params = record.params ?? {};
-  const position = Cesium.Cartesian3.fromDegrees(asNumber(params.lon, 0), asNumber(params.lat, 0), asNumber(params.height, 0));
+  const lon = asNumber(params.lon, 0);
+  const lat = asNumber(params.lat, 0);
+  const heightOffset = asNumber(params.height, 0);
   const hpr = new Cesium.HeadingPitchRoll(
     Cesium.Math.toRadians(asNumber(params.heading, 0)),
     Cesium.Math.toRadians(asNumber(params.pitch, 0)),
     Cesium.Math.toRadians(asNumber(params.roll, 0)),
   );
-  const orientation = Cesium.Transforms.headingPitchRollQuaternion(position, hpr);
   const scale = asNumber(params.scale, 1);
+  const scaleVec = new Cesium.Cartesian3(scale, scale, scale);
   const viewer = ctx.viewer;
-  const entity = viewer.entities.add({
-    name: label,
-    position,
-    orientation,
-    model: { uri: url, scale },
-    properties: { kind: "glb", name: label, __layerId: record.id },
+  const scene = viewer.scene;
+  const marine = params.marine === true;
+  const currentWaterZ = (): number => ctx.hydrology?.waterZ?.() ?? 0.0;
+  const isUnderwater = (): boolean => scene.camera.positionCartographic.height < currentWaterZ();
+
+  // 海工浮体（marine=true）以实时海面 waterZ 为基准浮动，保证水位变化或潮汐安全基线抬升时吃水线恒贴海面。
+  let lastWaterZ = marine ? currentWaterZ() : 0.0;
+  const buildTransform = (z: number): { pos: Cesium.Cartesian3; matrix: Cesium.Matrix4 } => {
+    const pos = Cesium.Cartesian3.fromDegrees(lon, lat, z);
+    const ori = Cesium.Transforms.headingPitchRollQuaternion(pos, hpr);
+    const matrix = Cesium.Matrix4.fromTranslationQuaternionRotationScale(pos, ori, scaleVec);
+    return { pos, matrix };
+  };
+  let { pos: position, matrix: modelMatrix } = buildTransform(marine ? lastWaterZ + heightOffset : heightOffset);
+
+  // 原生 Cesium.Model：避免 Entity model 被后加图元覆盖，并支持海工着色器与浮体交互。
+  const marineShader = marine ? createMarineModelShader(ctx.repo.scene().site.origin) : null;
+  const model = await Cesium.Model.fromGltfAsync({
+    url,
+    modelMatrix,
+    customShader: marineShader?.shader,
+    show: true,
   });
+  scene.primitives.add(model);
+
+  // 注册 ctx.vessel：点亮水面已有的吃水线动态拍浪白沫、接触阴影 AO 与波浪船体倒影。
+  if (marine) {
+    const axisMeters = (params.axisMeters as readonly [number, number, number] | undefined) ?? [50, 18, 0];
+    const footprint = (params.footprint as readonly [number, number, number] | undefined) ?? [8, 36, 4];
+    const colors = (params.colors as readonly [readonly [number, number, number], readonly [number, number, number], readonly [number, number, number]] | undefined)
+      ?? [[0.18, 0.22, 0.26], [0.22, 0.26, 0.30], [0.42, 0.46, 0.50]];
+    const worldToHull = new Cesium.Matrix4();
+    // 连续船壳包围盒必须保持未缩放的模型单位：model.modelMatrix 已含 scale，切勿重复乘 scale。
+    const hullLocal = Cesium.Matrix4.fromScale(new Cesium.Cartesian3(19.0, 6.4, 2.55));
+    Cesium.Matrix4.setTranslation(hullLocal, new Cesium.Cartesian3(1.0, -0.05, -5.0 + 2.55), hullLocal);
+    const syncHull = (): void => {
+      Cesium.Matrix4.multiply(model.modelMatrix, hullLocal, worldToHull);
+      Cesium.Matrix4.inverse(worldToHull, worldToHull);
+    };
+    syncHull();
+
+    const vesselHandle = {
+      position: () => (model.modelMatrix ? Cesium.Matrix4.getTranslation(model.modelMatrix, new Cesium.Cartesian3()) : null),
+      localPoint: (point: Cesium.Cartesian3) => Cesium.Matrix4.multiplyByPoint(model.modelMatrix, point, new Cesium.Cartesian3()),
+      shaftOccluder: () => (model.show ? worldToHull : null),
+      surfaceProfile: () => (model.show ? { axisMeters, footprint, colors } : null),
+    };
+    ctx.vessel = vesselHandle;
+    // 每帧同步海工着色器与浮体吃水高度：潮位、水色、时间、模型锚点与相机水上/水下状态。
+    const tick = (): void => {
+      if (!model.show) return;
+      const wz = currentWaterZ();
+      if (Math.abs(wz - lastWaterZ) > 1e-3) {
+        lastWaterZ = wz;
+        const next = buildTransform(wz + heightOffset);
+        position = next.pos;
+        model.modelMatrix = next.matrix;
+        syncHull();
+      }
+      marineShader?.update(
+        wz,
+        ctx.hydrology?.waterColor?.() ?? [0.02, 0.195, 0.26],
+        performance.now() * 0.001,
+        position,
+        !isUnderwater(),
+      );
+    };
+    scene.preRender.addEventListener(tick);
+    return {
+      setVisible(next: boolean) {
+        model.show = next;
+      },
+      dispose() {
+        scene.preRender.removeEventListener(tick);
+        if (!viewer.isDestroyed()) scene.primitives.remove(model);
+        if (ctx.vessel === vesselHandle) ctx.vessel = null;
+      },
+    };
+  }
+
   return {
     setVisible(next: boolean) {
-      entity.show = next;
+      model.show = next;
     },
     dispose() {
-      if (!viewer.isDestroyed()) viewer.entities.remove(entity);
+      if (!viewer.isDestroyed()) scene.primitives.remove(model);
     },
   };
 }
