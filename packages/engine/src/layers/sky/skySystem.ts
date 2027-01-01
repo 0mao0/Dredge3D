@@ -45,8 +45,8 @@ interface QualityPreset {
 const QUALITY: Record<SkyQuality, QualityPreset> = {
   // 步数随时间累积下调约 1/3（8 帧≈8 倍有效采样补回噪声），56 步与 96 步实拍无可辨差
   low: { textureScale: 0.45, steps: 28, lightSteps: 3, primarySteps: 8, atmoScale: 0.4, shadowSteps: 5, shadowScale: 0.2, cloudLightSteps: 0 },
-  med: { textureScale: 0.5, steps: 40, lightSteps: 4, primarySteps: 10, atmoScale: 0.6, shadowSteps: 8, shadowScale: 0.3, cloudLightSteps: 8 },
-  high: { textureScale: 0.6, steps: 64, lightSteps: 8, primarySteps: 12, atmoScale: 0.75, shadowSteps: 12, shadowScale: 0.4, cloudLightSteps: 14 },
+  med: { textureScale: 0.5, steps: 40, lightSteps: 4, primarySteps: 10, atmoScale: 0.6, shadowSteps: 8, shadowScale: 0.24, cloudLightSteps: 8 },
+  high: { textureScale: 0.6, steps: 64, lightSteps: 8, primarySteps: 12, atmoScale: 0.75, shadowSteps: 12, shadowScale: 0.32, cloudLightSteps: 14 },
 };
 
 export interface SkySystem {
@@ -141,7 +141,7 @@ export function addSkySystem(
     return Cesium.Cartesian3.normalize(fixed, new Cesium.Cartesian3());
   };
 
-  const dynamics = new CloudDynamics(clouds, sunDirWC, siteUp);
+  const dynamics = new CloudDynamics(clouds, sunDirWC, siteUp, atmosphere);
   const removeDynamics = scene.preRender.addEventListener(onPreRender);
   // 烘焙实例不带水下门：环境图必须永远是真实天空（水下抬头看到的斯涅尔窗从这里取色）。
   // 环境图仅为 256×128 模糊反射源，独立钳制步进与光深步数可削减 >85% 的周期性烘焙尖峰。
@@ -154,12 +154,24 @@ export function addSkySystem(
   const reflectionAtmosphere = createAtmosphereStage(atmosphere);
   reflectionAtmosphere.uniforms.uPrimarySteps = () => Math.min(atmosphere.primarySteps, 8);
   reflectionAtmosphere.uniforms.uLightSteps = () => Math.min(atmosphere.lightSteps, 3);
+  // 环境图相机固定在站点上方 4 m，高度雾按该海拔计算，不跟随主相机；同时关闭地形重打光与微细节。
+  reflectionAtmosphere.uniforms.uCameraHeight = () => 4.0;
+  reflectionAtmosphere.uniforms.uTerrainRelight = () => 0.0;
+  reflectionAtmosphere.uniforms.uTerrainDetail = () => 0.0;
+  const camEnuScratch = new Cesium.Cartesian3();
+  const camModEN: [number, number] = [0, 0];
+  const enuEastTuple: [number, number, number] = [enuToEcef[0], enuToEcef[1], enuToEcef[2]];
+  const enuNorthTuple: [number, number, number] = [enuToEcef[4], enuToEcef[5], enuToEcef[6]];
+  atmosphere.cameraModEN = camModEN;
+  atmosphere.enuEast = enuEastTuple;
+  atmosphere.enuNorth = enuNorthTuple;
   const environment = createSkyEnvironment(
     scene, reflectionAtmosphere, reflectionCloud.cloud,
     envOrigin,
     siteUp,
     sunDirWC,
     isSeaOn,
+    () => dynamics.physicalSunColor,
   );
 
   let composite: Cesium.PostProcessStageComposite | null = null;
@@ -180,6 +192,12 @@ export function addSkySystem(
     Cesium.Cartesian3.normalize(siteEcef, siteUp);
     Cesium.Transforms.eastNorthUpToFixedFrame(siteEcef, Cesium.Ellipsoid.WGS84, enuToEcef);
     Cesium.Matrix4.inverse(enuToEcef, enuFromEcef);
+    enuEastTuple[0] = enuToEcef[0];
+    enuEastTuple[1] = enuToEcef[1];
+    enuEastTuple[2] = enuToEcef[2];
+    enuNorthTuple[0] = enuToEcef[4];
+    enuNorthTuple[1] = enuToEcef[5];
+    enuNorthTuple[2] = enuToEcef[6];
     Cesium.Cartesian3.multiplyByScalar(siteUp, 4, envScratch);
     Cesium.Cartesian3.add(siteEcef, envScratch, envOrigin);
     anchorLon = lonDeg;
@@ -202,6 +220,13 @@ export function addSkySystem(
     // 地景雾霭高空衰减：120km 起线性淡出、320km 归零（近地区间完全不变）。
     // 机位再高，雾程＝整屏百公里级散射，会把贴地影像糊成纯蓝（11-15「高空全蓝」实证）。
     atmosphere.spaceFade = Cesium.Math.clamp(1 - (h - 120e3) / 200e3, 0, 1);
+    // 高度雾按相机真实海拔计算（WGS84 椭球半径随纬度变化，不能用地心距减 6371km）。
+    atmosphere.cameraHeight = h;
+    // CPU 双精度求取相机在站点 ENU 平面上的坐标并取模，为 GPU 地形程序化微细节提供零抖动锁点。
+    Cesium.Matrix4.multiplyByPoint(enuFromEcef, viewer.camera.positionWC, camEnuScratch);
+    const wrap = 2048;
+    camModEN[0] = ((camEnuScratch.x % wrap) + wrap) % wrap;
+    camModEN[1] = ((camEnuScratch.y % wrap) + wrap) % wrap;
     groundFade = 1 - Cesium.Math.clamp(
       (h - clouds.fadeStart) / Math.max(clouds.fadeEnd - clouds.fadeStart, 1),
       0, 1,

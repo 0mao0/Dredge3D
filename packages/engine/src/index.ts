@@ -73,6 +73,8 @@ export { installTideTable, tideState, tideTick } from "./core/tide";
 export { tideDeltaM } from "./core/tideMath";
 export { FILL_DEPOSITION } from "./config";
 export { highResolutionScale, resolutionScaleForQuality } from "./core/renderQuality";
+export { computePhysicalSunLight } from "./core/sunLighting";
+export type { PhysicalSunLight, PhysicalSunParams } from "./core/sunLighting";
 
 export { atmosphereLayer } from "./layers/atmosphere";
 export type { AtmosphereLayer } from "./layers/atmosphere";

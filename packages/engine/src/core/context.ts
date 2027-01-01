@@ -108,6 +108,8 @@ export interface SkyEnvironmentSource {
   readonly texture: unknown | null;
   readonly ready: boolean;
   readonly up: Cesium.Cartesian3;
+  /** 当前物理太阳光色（归一化线性色相），供水面等模块共享。 */
+  readonly sunColor?: Cesium.Cartesian3;
 }
 
 /** 图层间唯一的通信通道：只允许具名事件，禁止互相 import。 */

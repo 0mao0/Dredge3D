@@ -51,6 +51,15 @@ float fragWorldDistance(float depth) {
   return length(eyeCoord.xyz / eyeCoord.w);
 }
 
+// 指定屏幕像素的深度反算距离：邻域采样必须用邻域自己的屏幕坐标，
+// 否则用当前像素坐标配邻居深度会得到错误距离，导致重建法线失真。
+float fragWorldDistanceAt(vec2 fragCoord, float depth) {
+  if (depth >= 0.999999) return 1.0e9;
+  vec4 eyeCoord = czm_windowToEyeCoordinates(fragCoord, depth);
+  if (abs(eyeCoord.w) < 1e-12) return 1.0e9;
+  return length(eyeCoord.xyz / eyeCoord.w);
+}
+
 // ---------- 大气散射（移植 wwwtyro/glsl-atmosphere，MIT） ----------
 
 const float SKY_EARTH_R = 6371e3;
@@ -80,7 +89,7 @@ uniform float uSunIntensity;
 // 对地景像素传 fragment 距离即可得到雾霭内散射。
 // 射线没入虚拟球面时在入点截断（外部观察的弦穿地情形），
 // 高度取 0 下限防 exp 过冲，避免地平线以下出现暗红消光带。
-vec3 atmosphereScatter(vec3 ro, vec3 rd, vec3 sun, float maxDist, float primarySteps, float lightSteps) {
+vec3 atmosphereScatter(vec3 ro, vec3 rd, vec3 sun, float maxDist, float primarySteps, float lightSteps, float multiScatter) {
   vec2 ta = raySphere(ro, rd, SKY_ATMO_R);
   if (ta.y <= 0.0) return vec3(0.0);
   float t0 = max(ta.x, 0.0);
@@ -101,6 +110,7 @@ vec3 atmosphereScatter(vec3 ro, vec3 rd, vec3 sun, float maxDist, float primaryS
   float odO = 0.0;
   vec3 sumR = vec3(0.0);
   vec3 sumM = vec3(0.0);
+  vec3 sumMS = vec3(0.0);
   float t = t0 + seg * 0.5;
   for (int i = 0; i < 32; i++) {
     if (float(i) >= primarySteps) break;
@@ -111,11 +121,15 @@ vec3 atmosphereScatter(vec3 ro, vec3 rd, vec3 sun, float maxDist, float primaryS
     odR += dR;
     odM += dM;
     odO += ozoneDensity(h) * seg; // 臭氧：只进消光，不产生内散射（吸收体）
+    // 地球本影：太阳方向被地球本体遮挡时，该采样点不再接受直射光。
+    // raySphere 无交时返回 (1e12, -1e12)，故「未击中地球」= 近根 > 远根 或 近根 ≤ 0。
+    vec2 tgSun = raySphere(p, sun, SKY_EARTH_R);
+    bool sunVisible = (tgSun.x > tgSun.y) || (tgSun.x <= 0.0);
     vec2 tl = raySphere(p, sun, SKY_ATMO_R);
     float lodR = 0.0;
     float lodM = 0.0;
     float lodO = 0.0;
-    if (tl.y > 0.0) {
+    if (sunVisible && tl.y > 0.0) {
       float lseg = tl.y / lightSteps;
       float lt = lseg * 0.5;
       for (int j = 0; j < 8; j++) {
@@ -127,14 +141,40 @@ vec3 atmosphereScatter(vec3 ro, vec3 rd, vec3 sun, float maxDist, float primaryS
         lodO += ozoneDensity(lh) * lseg;
         lt += lseg;
       }
+      // 直射散射只在太阳可见时累加：本影内采样点直射项严格为 0，仅由多重散射补暮光。
+      vec3 atten = exp(-(uBetaR * (odR + lodR) + uBetaM * 1.1 * (odM + lodM)
+                       + SKY_BETA_O3 * (odO + lodO)));
+      sumR += atten * dR;
+      sumM += atten * dM;
     }
-    vec3 atten = exp(-(uBetaR * (odR + lodR) + uBetaM * 1.1 * (odM + lodM)
-                     + SKY_BETA_O3 * (odO + lodO)));
-    sumR += atten * dR;
-    sumM += atten * dM;
+    if (multiScatter > 0.001) {
+      // Hillaire 2020 思路的各向同性多重散射近似：用视线透过率与局部太阳高度
+      // 估算二阶及以上散射，补足单次散射缺失的柔和天光与暮光层次。
+      // 长光程下原始 viewTrans 红偏极强（蓝光被单次消光吃掉），直接累加会在
+      // 高日地平线糊出一条饱和橙色带；sqrt 弱化红偏，还原多次散射补回的蓝光。
+      vec3 viewTrans = exp(-(uBetaR * odR + uBetaM * 1.1 * odM + SKY_BETA_O3 * odO));
+      vec3 viewTransMS = sqrt(viewTrans);
+      float localSunMu = dot(normalize(p), sun);
+      float msSun = smoothstep(-0.18, 0.35, localSunMu);
+      vec3 sigmaS = uBetaR * exp(-h / SKY_H_R) + vec3(uBetaM * exp(-h / SKY_H_M));
+      vec3 sunAtten = sunVisible
+        ? exp(-(uBetaR * lodR + uBetaM * 1.1 * lodM + SKY_BETA_O3 * lodO))
+        : vec3(0.0);
+      sumMS += viewTransMS * sigmaS * seg * msSun * (0.28 + 0.72 * sunAtten);
+    }
     t += seg;
   }
-  return (sumR * uBetaR * phR + sumM * uBetaM * phM) * uSunIntensity;
+  // 太阳高度门控：高日时多重散射只留轻微天光提亮，低日/暮光时才贡献霞光，
+  // 避免正午/上午地平线出现与物理不符的橙色带。
+  float msDay = 1.0 - smoothstep(0.08, 0.40, dot(sun, normalize(ro)));
+  float msScale = mix(0.20, 1.0, msDay);
+  return (sumR * uBetaR * phR + sumM * uBetaM * phM
+        + sumMS * (1.0 / (4.0 * PI)) * multiScatter * 0.32 * msScale) * uSunIntensity;
+}
+
+// 兼容旧调用（Bruneton 等）：默认关闭多重散射，保持原单次散射口径。
+vec3 atmosphereScatter(vec3 ro, vec3 rd, vec3 sun, float maxDist, float primarySteps, float lightSteps) {
+  return atmosphereScatter(ro, rd, sun, maxDist, primarySteps, lightSteps, 0.0);
 }
 
 // 沿视线到表面的光学深度（用于地景透过率）
@@ -216,14 +256,18 @@ vec3 skySunDisplay(vec3 scatter, float skyExposure, vec3 ro, vec3 rd, vec3 sun, 
   float direct = visible * (1.0 - exp(-power));
   vec3 sky = skyBackgroundDisplay(softFilmic(scatter * skyExposure), elevation,
                                   length(ro) - SKY_EARTH_R);
-  // 低太阳附近的前向散射向日光色靠拢；侧向保留原先的天空颜色。
+  // 低太阳附近的前向散射向物理日光色靠拢；侧向保留原先的天空颜色。
   float lowSun = 1.0 - smoothstep(0.12, 0.40, elevation);
-  vec3 warm = mix(vec3(1.0), vec3(1.0, 0.80, 0.59), lowSun);
+  vec3 transRaw = sunTransmittance(ro, sun);
+  vec3 physWarm = transRaw / max(max(transRaw.r, max(transRaw.g, transRaw.b)), 1e-4);
+  vec3 warm = mix(vec3(1.0), physWarm, lowSun);
   float air = exp(-angle * angle / 0.025) * direct;
   float luminance = dot(sky, vec3(0.2126, 0.7152, 0.0722));
   vec3 sunlitAir = warm * (luminance / dot(warm, vec3(0.2126, 0.7152, 0.0722)));
   sky = mix(sky, min(sunlitAir, vec3(1.0)), air * lowSun * 0.88);
-  float halo = direct * 0.42 / (1.0 + angle * angle / 0.00065);
+  // 双层物理 Mie 日晕：宽层柔和日华 + 窄层锐利耀核。
+  float halo = direct * (0.22 / (1.0 + angle * angle / 0.0045)
+                       + 0.36 / (1.0 + angle * angle / 0.00028));
   sky += (1.0 - sky) * warm * halo;
   vec3 core = mix(warm, vec3(1.0), 0.90);
   return mix(sky, max(sky, core), disc * direct);

@@ -75,6 +75,7 @@ export const SKY_CONTROLS: readonly SkyControl[] = [
   },
   range("clouds", "basic", "shadowSelf", "云际阴影", 0, 1, 0.01, 0, "%", 100, "input", { scope: "clouds", key: "shadowMap", equals: 1 }),
   range("clouds", "basic", "groundShadow", "地面云影", 0, 1, 0.01, 0, "%", 100, "input", { scope: "clouds", key: "shadowMap", equals: 1 }),
+  range("clouds", "basic", "tyndallStrength", "丁达尔光柱", 0, 2, 0.05, 2),
   range("clouds", "basic", "windBearing", "风向", 0, 360, 1, 0, "°"),
   range("clouds", "basic", "windSpeed", "云速", 0, 150, 1, 0, "m/s"),
 
@@ -122,6 +123,11 @@ export const SKY_CONTROLS: readonly SkyControl[] = [
   range("atmosphere", "atmosphere", "rayleighBlue", "Rayleigh 蓝平衡", 15e-6, 36e-6, 0.1e-6, 1, "×10⁻⁶", 1e6),
   range("atmosphere", "atmosphere", "mieMul", "Mie 倍率", 0.2, 6, 0.01),
   range("atmosphere", "atmosphere", "mieG", "Mie 方向性", 0, 0.95, 0.01),
+  range("atmosphere", "atmosphere", "multiScatter", "多重散射", 0, 2, 0.05, 2),
+  range("atmosphere", "atmosphere", "heightFogDensity", "山岚高度雾", 0, 1, 0.01, 0, "%", 100),
+  range("atmosphere", "atmosphere", "heightFogFalloff", "高度雾标高", 30, 600, 10, 0, "m"),
+  range("atmosphere", "atmosphere", "terrainRelight", "地形日光立体", 0, 1, 0.01, 0, "%", 100),
+  range("atmosphere", "atmosphere", "terrainDetail", "地形微细节", 0, 1, 0.01, 0, "%", 100),
 
   // 与云的「渲染与调试」对称：手动改过即锁定，画质档不再覆盖（lightSteps 恒 3，不暴露）
   range("atmosphere", "atmoRender", "primarySteps", "天空步进", 4, 24, 1, 0),

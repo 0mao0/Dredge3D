@@ -1,7 +1,9 @@
 import * as Cesium from "cesium";
+import { computePhysicalSunLight } from "../../core/sunLighting";
 import { GLSL_MATH } from "./glslCommon";
 import { FAMILY_GLSL, SCATTER_GLSL } from "./families";
 import type { CloudNoise } from "./noise";
+import type { AtmosphereParams } from "./atmosphere";
 
 export interface CloudParams {
   /** 全局云量 0..1，控制成云云胞数量 */
@@ -36,6 +38,8 @@ export interface CloudParams {
   shadowSelf: number;
   /** 地面云影 0..1：把云柱光厚投到地面/水面的压暗强度；热力图读数敏感，默认轻档 */
   groundShadow: number;
+  /** 天空云隙丁达尔光柱（耶稣光）强度 0..2：控制 3D 云影体光与屏幕空间径向云隙耀光 */
+  tyndallStrength: number;
   /** 云影图 pass 总开关：0=关（stage 摘出链，帧时全额返还），1=开 */
   shadowMap: number;
   /** 云层区域半径（米，以站点为圆心） */
@@ -85,9 +89,10 @@ export const DEFAULT_CLOUDS: CloudParams = {
   coreStrength: 0.45,
   clusterStrength: 0.35,
   shadowSelf: 0.85,
-  groundShadow: 0.15,
-  // 默认关：用户实测观感增益不明显，先省回 ~12% 帧时；要效果时面板一键开
-  shadowMap: 0,
+  groundShadow: 0.24,
+  tyndallStrength: 0.85,
+  // 默认开启云影图：让海面与山体呈现自然移动云影，面板仍可一键关闭。
+  shadowMap: 1,
   regionRadius: 68_000,
   clearSite: 0.25,
   clearRadius: 12_000,
@@ -764,11 +769,26 @@ uniform float uAirCloudBase;
 uniform float uAirOpacity;
 uniform float uAirShadowMap;
 uniform float uGroundFade;
+uniform float uTyndallStrength;
 uniform vec2 uShadowTexel;
 uniform float u_underwater;
 in vec2 v_textureCoordinates;
 
 ${GLSL_MATH}
+
+// Interleaved Gradient Noise：打散体积步进与径向步进的分层条带。
+float tyndallIgn(vec2 p) {
+  return fract(52.9829189 * fract(dot(p, vec2(0.06711056, 0.00583715))));
+}
+
+// 双瓣 Mie 前向散射相位：兼顾迎光金辉扇面与正午/侧光斜射银白光束。
+float tyndallPhase(float mu) {
+  float g1 = 0.72;
+  float g2 = 0.28;
+  float p1 = (1.0 - g1 * g1) / pow(max(1.0 + g1 * g1 - 2.0 * g1 * mu, 0.04), 1.5);
+  float p2 = (1.0 - g2 * g2) / pow(max(1.0 + g2 * g2 - 2.0 * g2 * mu, 0.04), 1.5);
+  return clamp((p1 * 0.24 + p2 * 0.42) / 12.56637, 0.0, 2.2);
+}
 
 // 云影图手写双线性：按名绑定的输出纹理采样器过滤模式不受控，
 // 330m 级纹素在最近邻采样下会出方块影，4 tap 直接保证平滑。
@@ -783,56 +803,119 @@ float shadowMapSmooth(vec2 suv, vec2 texel) {
   return mix(mix(s00, s10, f.x), mix(s01, s11, f.x), f.y);
 }
 
-// 只累计眼睛到云底之间、实际看得见的空气。没有云影对比的均匀天光已由大气阶段提供。
+// 双机制天空丁达尔光柱（耶稣光）：
+// 1) 世界空间 3D 云影体光（18 步 IGN 抖动）：依赖云影对比门控，仅在云隙穿梭时亮起，晴空零泛白；
+// 2) 屏幕空间径向云隙耀光（16 步 IGN 抖动）：沿像素→太阳方向采样高分辨率云边空隙，雕出放射状光束。
 vec3 computeTyndallRays(vec2 uv, vec3 rd, vec3 sunWC, vec3 sunEnu, float cloudFade) {
-  float mu = max(dot(rd, sunWC), 0.0);
-  float day = smoothstep(0.025, 0.14, sunEnu.z);
+  float strength = max(uTyndallStrength, 0.0);
+  float day = smoothstep(0.02, 0.14, sunEnu.z);
   vec3 eye = (uEnuFromEcef * vec4(czm_viewerPositionWC, 1.0)).xyz;
   float gap = uAirCloudBase - eye.z;
-  if (mu < 0.12 || gap <= 0.0 || day * cloudFade * uAirOpacity < 0.001) return vec3(0.0);
-  vec3 ray = (uEnuFromEcef * vec4(rd, 0.0)).xyz;
+  if (strength < 0.005 || gap <= 0.0 || day * cloudFade * uAirOpacity < 0.001) return vec3(0.0);
+
+  float mu = dot(rd, sunWC);
+  float muPos = max(mu, 0.0);
   float sceneDistance = fragWorldDistance(texture(depthTexture, uv).r);
-  float cloudBaseDistance = gap / max(ray.z, 0.001);
-  float path = min(min(sceneDistance, cloudBaseDistance), 18000.0);
-  if (path < 60.0) return vec3(0.0);
-  vec4 rayClip = czm_projection * vec4(czm_viewRotation * rd, 0.0);
-  vec4 sunClip = czm_projection * vec4(czm_viewRotation * sunWC, 0.0);
-  vec3 across = normalize(vec3(-sunEnu.y, sunEnu.x + 1e-7, 0.0));
-  vec3 vertical = cross(sunEnu, across);
-  float lit = 0.0, shadow = 0.0, lit2 = 0.0;
-  const int count = 12;
-  float dt = path / float(count);
-  for (int i = 0; i < count; i++) {
-    float sampleDistance = (float(i) + 0.5) * dt;
-    vec3 point = eye + ray * sampleDistance;
-    float weight = exp(-sampleDistance / 9000.0) * dt / 9000.0;
-    float access;
-    if (uAirShadowMap > 0.5) {
-      vec2 suv = vec2(dot(point, across), dot(point, vertical)) / uShadowExtent + 0.5;
-      if (any(greaterThan(abs(suv - 0.5), vec2(0.49)))) continue;
-      access = exp(-6.0 * shadowMapSmooth(suv, uShadowTexel));
-    } else {
-      // 无阴影图时，将采样点沿太阳方向投到局部云底平面。屏幕外无云数据，不延伸边缘像素。
-      float lightPath = max(gap - ray.z * sampleDistance, 0.0) / max(sunEnu.z, 0.025);
-      vec4 projected = rayClip * sampleDistance + sunClip * lightPath;
-      if (projected.w <= 0.0) continue;
-      vec2 cloudUV = 0.5 + 0.5 * projected.xy / projected.w;
-      vec2 border = min(cloudUV, 1.0 - cloudUV);
-      weight *= smoothstep(0.0, 0.025, min(border.x, border.y));
-      access = 1.0 - smoothstep(0.04, 0.88, texture(uCloudBuffer, clamp(cloudUV, 0.0, 1.0)).a);
+  float jit = tyndallIgn(gl_FragCoord.xy);
+  // 太阳高度色温：晨昏呈暖金琥珀，正午呈清澈暖银白。
+  vec3 tint = mix(vec3(1.0, 0.76, 0.48), vec3(1.0, 0.96, 0.88), smoothstep(0.05, 0.45, sunEnu.z));
+
+  // ---- 机制 A：世界空间 3D 云影体积光柱（覆盖迎光、侧光与正午云底斜射光柱）----
+  float volShaft = 0.0;
+  if (uAirShadowMap > 0.5 && mu > -0.15) {
+    vec3 ray = (uEnuFromEcef * vec4(rd, 0.0)).xyz;
+    float cloudBaseDistance = ray.z > 0.002 ? gap / ray.z : 28000.0;
+    float path = min(min(sceneDistance, cloudBaseDistance), 26000.0);
+    if (path > 120.0) {
+      vec3 across = normalize(vec3(-sunEnu.y, sunEnu.x + 1e-7, 0.0));
+      vec3 vertical = cross(sunEnu, across);
+      vec2 sideStep = vec2(max(uShadowTexel.x * 3.5, 0.008), 0.0);
+      float litAcc = 0.0;
+      float contrastAcc = 0.0;
+      float prevT = 80.0;
+      const int VOL_STEPS = 18;
+      for (int i = 0; i < VOL_STEPS; i++) {
+        float u0 = (float(i) + jit) / float(VOL_STEPS);
+        // 温和二次分布：近中景密、远景疏，兼顾山海空域层次。
+        float sampleDistance = mix(80.0, path, u0 * (0.45 + 0.55 * u0));
+        float dt = max(sampleDistance - prevT, 1.0);
+        prevT = sampleDistance;
+        vec3 point = eye + ray * sampleDistance;
+        vec2 suv = vec2(dot(point, across), dot(point, vertical)) / uShadowExtent + 0.5;
+        if (any(greaterThan(abs(suv - 0.5), vec2(0.485)))) continue;
+        float od = shadowMapSmooth(suv, uShadowTexel) * 6.0;
+        float access = exp(-1.15 * od);
+        // 检测光束左右两侧是否存在厚云阴影：只有夹在云影之间的明亮空气通道才发亮，万里晴空严格为 0。
+        float odSideL = shadowMapSmooth(clamp(suv - sideStep, vec2(0.005), vec2(0.995)), uShadowTexel) * 6.0;
+        float odSideR = shadowMapSmooth(clamp(suv + sideStep, vec2(0.005), vec2(0.995)), uShadowTexel) * 6.0;
+        float nearbyCloud = 1.0 - exp(-0.95 * max(odSideL, odSideR));
+        float altWeight = exp(-max(point.z, 0.0) / 3600.0);
+        float w = exp(-sampleDistance / 13500.0) * (dt / 7500.0) * altWeight;
+        litAcc += access * nearbyCloud * w;
+        contrastAcc += (1.0 - access) * w;
+      }
+      // 有真实云影起伏（无论沿视线或横向夹缝）才允许出光柱。
+      float cloudGate = smoothstep(0.010, 0.12, contrastAcc + litAcc * 0.70);
+      float phase = tyndallPhase(mu);
+      volShaft = litAcc * cloudGate * phase * 2.15;
     }
-    lit += access * weight;
-    lit2 += access * access * weight;
-    shadow += (1.0 - access) * weight;
   }
-  float contrast = smoothstep(0.015, 0.25, shadow);
-  // 同一视线须穿过明暗不同的空气；均匀薄云不能凭平均透光率生成发白的光幕。
-  float total = max(lit + shadow, 0.0001);
-  float meanAccess = lit / total;
-  float variance = max(0.0, lit2 / total - meanAccess * meanAccess);
-  float gaps = smoothstep(0.002, 0.075, variance);
-  vec3 tint = mix(vec3(1.0, 0.79, 0.56), vec3(1.0, 0.96, 0.86), smoothstep(0.06, 0.42, sunEnu.z));
-  return tint * (0.76 * gaps * lit * contrast * pow(mu, 4.0) * day * cloudFade * uAirOpacity);
+
+  // ---- 机制 B：屏幕空间径向云隙透射耶稣光（真实累积遮挡：云核切出暗影扇、云缝迸发放射金光）----
+  float radialShaft = 0.0;
+  if (muPos > 0.14) {
+    vec4 sunClip = czm_projection * vec4(czm_viewRotation * sunWC, 0.0);
+    if (sunClip.w > 0.01) {
+      vec2 sunUV = 0.5 + 0.5 * sunClip.xy / sunClip.w;
+      vec2 toSun = sunUV - uv;
+      float distSun = length(toSun);
+      float sunOnFrame = 1.0 - smoothstep(0.95, 1.75, max(abs(sunUV.x - 0.5), abs(sunUV.y - 0.5)) * 2.0);
+      if (sunOnFrame > 0.005 && distSun > 0.004) {
+        vec2 rayDir2 = toSun / distSun;
+        float marchLen = min(distSun, 0.85);
+        float occRay = 0.0;
+        float occLeft = 0.0;
+        float occRight = 0.0;
+        float skyFrac = 0.0;
+        // 垂直于放射方向的微小侧偏，用于判断太阳周边是否存在云团对比（晴空侧偏也为 0 → 零泛白）。
+        vec2 perpUV = vec2(-rayDir2.y, rayDir2.x) * 0.045;
+        const int RAD_STEPS = 16;
+        for (int i = 0; i < RAD_STEPS; i++) {
+          float f = (float(i) + jit) / float(RAD_STEPS);
+          vec2 suv = uv + rayDir2 * (marchLen * (0.04 + 0.90 * f));
+          vec2 b = min(suv, 1.0 - suv);
+          float inView = smoothstep(0.0, 0.025, min(b.x, b.y));
+          if (inView <= 0.001) continue;
+          vec2 cUV = clamp(suv, vec2(0.001), vec2(0.999));
+          float clA = texture(uCloudBuffer, cUV).a;
+          float sDist = fragWorldDistance(texture(depthTexture, cUV).r);
+          // 前景地形/船体同样作为物理遮挡体截断光束。
+          float solidBlock = 1.0 - smoothstep(2500.0, 22000.0, sDist);
+          float wStep = (1.0 - 0.55 * f) * inView;
+          occRay += max(clA, solidBlock) * wStep;
+          occLeft += texture(uCloudBuffer, clamp(cUV + perpUV * (0.5 + 0.5 * f), vec2(0.001), vec2(0.999))).a * wStep;
+          occRight += texture(uCloudBuffer, clamp(cUV - perpUV * (0.5 + 0.5 * f), vec2(0.001), vec2(0.999))).a * wStep;
+          skyFrac += wStep;
+        }
+        float normW = max(skyFrac, 0.001);
+        float rayDensity = occRay / normW;
+        float sideDensity = max(occLeft, occRight) / normW;
+        // 真实物理放射透射：沿线无厚云（rayDensity 小）→ 亮光束；遇厚云核（rayDensity 大）→ 深暗影扇！
+        float shaftTrans = exp(-rayDensity * 3.8);
+        // 仅当本束光旁边确实存在云团遮挡（或太阳周边被云切出缝隙）时显现放射耶稣光，纯晴空严格归零。
+        float cloudNearby = smoothstep(0.06, 0.34, max(sideDensity, rayDensity * 0.65));
+        float radialFade = exp(-distSun * 1.35) * smoothstep(0.015, 0.08, distSun);
+        float fgGate = smoothstep(220.0, 3000.0, sceneDistance);
+        float angFocus = pow(muPos, 1.8) * (0.35 + 0.65 * pow(muPos, 3.0));
+        radialShaft = shaftTrans * cloudNearby * radialFade * angFocus * sunOnFrame * fgGate * 0.62;
+      }
+    }
+  }
+
+  float combined = (volShaft + radialShaft) * day * cloudFade * uAirOpacity * strength;
+  // 温和软膝封顶，保留戏剧光感同时严防大面积死白过曝。
+  combined = combined / (1.0 + combined * 0.65);
+  return tint * combined;
 }
 
 void main() {
@@ -865,7 +948,11 @@ void main() {
         vec2 suv = vec2(dot(e, st1), dot(e, st2)) / uShadowExtent + 0.5;
         if (max(abs(suv.x - 0.5), abs(suv.y - 0.5)) < 0.495) {
           float od = shadowMapSmooth(suv, uShadowTexel) * 6.0;
-          color *= mix(1.0, exp(-od * 0.9), uGroundShadow * uGroundFade * dayK);
+          // 远海掠射角下云影被透视压扁成黑灰油污条斑：距离淡出 + 带冷天光底色的柔和阴影。
+          float shadowDistFade = 1.0 - smoothstep(3200.0, 12000.0, fragDist);
+          float shadowAlpha = uGroundShadow * uGroundFade * dayK * shadowDistFade;
+          vec3 shadowTint = mix(vec3(0.76, 0.84, 0.94), vec3(1.0), exp(-od * 0.85));
+          color *= mix(vec3(1.0), shadowTint, shadowAlpha);
         }
       }
     }
@@ -1029,6 +1116,7 @@ export function createCloudStages(
       uAirCloudBase: () => params.baseHeight,
       uAirOpacity: () => params.globalAlpha,
       uGroundFade: () => opts?.shadow?.groundFade?.() ?? 0.0,
+      uTyndallStrength: () => params.tyndallStrength,
       u_underwater: () => (isUnderwater?.() ?? 0.0),
     },
   });
@@ -1042,6 +1130,8 @@ export class CloudDynamics {
   private readonly windDir: Cesium.Cartesian3;
 
   sunColor = new Cesium.Cartesian3(1, 1, 1);
+  /** 未乘云曝光增益的归一化物理太阳色，供水面等模块共享。 */
+  physicalSunColor = new Cesium.Cartesian3(1, 0.96, 0.88);
   ambTop = new Cesium.Cartesian3(1, 1, 1);
   ambBottom = new Cesium.Cartesian3(1, 1, 1);
   hazeColor = new Cesium.Cartesian3(1, 1, 1);
@@ -1050,6 +1140,7 @@ export class CloudDynamics {
     private readonly params: CloudParams,
     private readonly sunDirWC: () => Cesium.Cartesian3,
     private readonly siteUp: Cesium.Cartesian3,
+    private readonly atmosphere?: Pick<AtmosphereParams, "rayleighMul" | "rayleighBlue" | "mieMul" | "sunIntensity">,
   ) {
     const rad = ((params.windBearing + 90) * Math.PI) / 180; // ENU：x 东 y 北
     this.windDir = new Cesium.Cartesian3(Math.cos(rad), Math.sin(rad), 0);
@@ -1073,18 +1164,35 @@ export class CloudDynamics {
     );
   }
 
-  /** 每帧调用：依据太阳高度角刷新云的受光配色。 */
+  /** 每帧调用：依据太阳高度角刷新云的受光配色（与大气/水面共享物理太阳色）。 */
   update(): void {
     const sun = this.sunDirWC();
     const sunUp = Cesium.Cartesian3.dot(sun, this.siteUp);
     const t = Cesium.Math.clamp((sunUp - 0.03) / 0.32, 0, 1);
-    // 日落后阳光渐止直射云层（暮光余晖保留一段）
-    const dayK = Cesium.Math.clamp((sunUp + 0.07) * 8.0, 0, 1);
-    // 清澈晴空积云受光配色：直射光洁白饱满，云顶冷白、云底由蔚蓝天空与海面反光照亮，消除暗灰褐脏感。
-    this.sunColor = mix3([1.0, 0.52, 0.24], [1.0, 0.985, 0.96], t, 2.35 * dayK);
-    this.ambTop = mix3([0.17, 0.19, 0.24], [1.02, 1.02, 1.03], t, 1.0);
-    this.ambBottom = mix3([0.12, 0.15, 0.20], [0.78, 0.82, 0.87], t, 1.0);
-    this.hazeColor = mix3([0.16, 0.20, 0.32], [0.76, 0.89, 0.99], t, 1.0);
+    const light = computePhysicalSunLight(sunUp, this.atmosphere ?? {
+      rayleighMul: 0.82,
+      rayleighBlue: 22.8e-6,
+      mieMul: 0.9,
+      sunIntensity: 16.5,
+    });
+    const dayK = light.dayFactor;
+    this.physicalSunColor = new Cesium.Cartesian3(light.sunColor[0], light.sunColor[1], light.sunColor[2]);
+    // 云层曝光增益沿用原 2.35 量级，保持既有云亮度标定。
+    this.sunColor = new Cesium.Cartesian3(
+      light.sunColor[0] * 2.35 * dayK,
+      light.sunColor[1] * 2.35 * dayK,
+      light.sunColor[2] * 2.35 * dayK,
+    );
+    // 天空环境光按物理天光色相轻微染色，保持云顶冷白、云底通透。
+    const amb = light.skyAmbient;
+    const ambLum = Math.max(0.2126 * amb[0] + 0.7152 * amb[1] + 0.0722 * amb[2], 1e-4);
+    const tint = (ch: number): number => 1 + (amb[ch] / ambLum - 1) * 0.35;
+    const topBase = mix3([0.17, 0.19, 0.24], [1.02, 1.02, 1.03], t, 1.0);
+    const bottomBase = mix3([0.12, 0.15, 0.20], [0.78, 0.82, 0.87], t, 1.0);
+    const hazeBase = mix3([0.16, 0.20, 0.32], [0.76, 0.89, 0.99], t, 1.0);
+    this.ambTop = new Cesium.Cartesian3(topBase.x * tint(0), topBase.y * tint(1), topBase.z * tint(2));
+    this.ambBottom = new Cesium.Cartesian3(bottomBase.x * tint(0), bottomBase.y * tint(1), bottomBase.z * tint(2));
+    this.hazeColor = new Cesium.Cartesian3(hazeBase.x * tint(0), hazeBase.y * tint(1), hazeBase.z * tint(2));
   }
 }
 

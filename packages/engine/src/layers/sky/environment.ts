@@ -12,6 +12,7 @@ export function createSkyEnvironment(
   up: Cesium.Cartesian3,
   sunDirectionWC: () => Cesium.Cartesian3,
   isSeaOn: () => boolean,
+  sunColor?: () => Cesium.Cartesian3,
 ): SkyEnvironmentSource & { dispose(): void; invalidate(): void } {
   const C = Cesium as unknown as Record<string, any>;
   const context = (scene as any).context;
@@ -98,6 +99,7 @@ export function createSkyEnvironment(
     get texture() { return output; },
     get ready() { return ready && !disposed; },
     up,
+    get sunColor() { return sunColor?.(); },
     /** 跨区重锚后强制下一帧立即重烘当地天空环境图。 */
     invalidate() {
       lastMs = -Infinity;
