@@ -129,15 +129,19 @@ export async function createEngine(options: CreateEngineOptions): Promise<Engine
     globe.showGroundAtmosphere = false;
     globe.enableLighting = false;
     globe.depthTestAgainstTerrain = false;
-    // 卫片/地形瓦片加载策略：放宽屏幕空间误差、关闭祖先/兄弟预加载、扩大瓦片缓存，
-    // 避免低俯角视角一次拉取近 700 个 z=18 瓦片导致加载缓慢。
+    // 卫片/地形瓦片加载策略：开启祖先预加载确保跨区跳转 1-2 秒内逐级出图（false 会把整屏锁死在无影像 L0 直至最深层叶瓦片全就绪）；
+    // 关闭兄弟预加载节省带宽、扩大缓存并提高各影像/地形源并发上限。
     globe.maximumScreenSpaceError = 2.8;
-    globe.preloadAncestors = false;
+    globe.preloadAncestors = true;
     globe.preloadSiblings = false;
     globe.tileCacheSize = 500;
-    // 充分利用 HTTP/2 多路复用，提高 Esri 影像与地形瓦片的并发请求上限。
+    // 充分利用 HTTP/2 多路复用，提高 Esri / 高德影像与地形瓦片的并发请求上限。
     Cesium.RequestScheduler.requestsByServer["server.arcgisonline.com:443"] = 18;
     Cesium.RequestScheduler.requestsByServer["elevation3d.arcgis.com:443"] = 18;
+    Cesium.RequestScheduler.requestsByServer["webst01.is.autonavi.com:443"] = 18;
+    Cesium.RequestScheduler.requestsByServer["webst02.is.autonavi.com:443"] = 18;
+    Cesium.RequestScheduler.requestsByServer["webst03.is.autonavi.com:443"] = 18;
+    Cesium.RequestScheduler.requestsByServer["webst04.is.autonavi.com:443"] = 18;
 
     scene.backgroundColor = Cesium.Color.fromCssColorString("#8fc7e8");
     if (scene.skyBox) scene.skyBox.show = false;

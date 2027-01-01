@@ -37,8 +37,8 @@ export const MAP_PROVIDERS: readonly MapProviderDef[] = [
     label: "Esri 卫星影像",
     url: "https://server.arcgisonline.com/ArcGIS/rest/services/World_Imagery/MapServer/tile/{z}/{y}/{x}",
     credit: "Esri, Maxar, Earthstar Geographics",
-    // 收敛到 z16（约 2.4 m/px），避免低俯角视角狂拉 z17~19 瓦片拖慢加载。
-    maximumLevel: 16,
+    // z17（约 1.2 m/px）显著消除近中景丘陵模糊感，同时避免 z18~19 狂拉瓦片。
+    maximumLevel: 17,
   },
   {
     id: "amap-imagery",
@@ -103,19 +103,19 @@ export const DEFAULT_MAP_TUNABLES: MapTunables = {
   provider: "esri-imagery",
   url: "",
   opacity: 1,
-  brightness: 1.06,
-  contrast: 1.1,
-  saturation: 1.12,
-  gamma: 0.96,
+  brightness: 0.96,
+  contrast: 1.02,
+  saturation: 0.96,
+  gamma: 1.02,
   hue: 0,
   baseColor: "#0a4b60",
   groundAtmosphere: true,
   atmoLightIntensity: 11.5,
-  atmoSaturationShift: 0.06,
-  atmoBrightnessShift: 0.02,
+  atmoSaturationShift: 0.04,
+  atmoBrightnessShift: 0.0,
   fogEnabled: true,
-  fogDensity: 0.00018,
-  detailSse: 2.2,
+  fogDensity: 0.00008,
+  detailSse: 2.0,
 };
 
 export interface MapLayerStatus {
