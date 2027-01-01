@@ -110,12 +110,17 @@ vec3 seaWaveNormal(vec2 p, float t, float fade) {
   return normalize(vec3(gx * 1.9, gy * 1.9, 1.0));
 }
 
-// 白浪沫带（foam streaks）：两向噪声按风向日漂移，阈值出丝状白沫。
-// UE 水面观感的一半是白浪——纯菲涅尔在远镜只剩色块。
+// 白浪沫带（Langmuir foam lace）：沿风向各向异性拉伸并叠加三频细节噪声，
+// 雕出纤细拉丝泡沫带与多孔碎泡网纹，杜绝低频值噪声铺出 80 m 宽糊状大白饼。
 float seaFoam(vec2 p, float t, float fade) {
-  float f = seaNoise(p * 0.0125 + vec2(-0.32, 0.12) * t);
-  float g = seaNoise(p * 0.0300 + vec2(0.20, 0.27) * t);
-  return smoothstep(0.55, 0.80, 0.6 * f + 0.4 * g) * (0.50 + 0.50 * fade);
+  mat2 wf = mat2(0.8910, 0.4540, -0.4540, 0.8910);
+  vec2 q = mod((wf * p) * vec2(0.42, 1.85), 2048.0);
+  float streak = seaNoise(q * 0.048 + vec2(-0.18, 0.07) * t);
+  float cluster = seaNoise(q * 0.175 + vec2(0.24, -0.14) * t);
+  float lace = seaNoise(mod(p * 0.52 + vec2(-0.35, 0.22) * t, 2048.0));
+  float band = smoothstep(0.56, 0.86, streak * 0.52 + cluster * 0.34 + lace * 0.14);
+  float holes = smoothstep(0.28, 0.76, lace * 0.65 + cluster * 0.35);
+  return band * holes * (0.35 + 0.65 * fade);
 }
 
 // 太阳粼星（sparkle）：2.5m 网格哈希、每格随机相位正弦尖峰，只对得准太阳方向的格子亮。
@@ -138,11 +143,11 @@ vec3 seaSkyColor(vec3 dirWC, vec3 upW) {
   float day = clamp(dot(sunW, upW) * 2.0 + 0.35, 0.0, 1.0);
   float up = clamp(dot(dirWC, upW), 0.0, 1.0);
   float sdot = max(dot(dirWC, sunW), 0.0);
-  // 背向太阳时真实大气仍有多次散射的亮地平（和大气渲染同调），
-  // 反射不能掉成黑色——水面「发乌没海感」的根因（2026-11-01 诊断）。
-  vec3 zenith = mix(vec3(0.10, 0.14, 0.20), vec3(0.44, 0.62, 0.84), day);
-  vec3 horizon = mix(vec3(0.40, 0.48, 0.58), vec3(0.86, 0.77, 0.66), pow(sdot, 0.6))
-               * (0.55 + 0.45 * day);
+  // 背向太阳时真实大气仍有多次散射的清澈浅蓝地平（与大气散射同调），
+  // 避免远海混入暗灰泥色导致海天交界出现生硬灰带。
+  vec3 zenith = mix(vec3(0.08, 0.13, 0.22), vec3(0.28, 0.54, 0.86), day);
+  vec3 horizon = mix(vec3(0.62, 0.78, 0.94), vec3(0.92, 0.85, 0.74), pow(sdot, 0.75))
+               * mix(0.22, 1.0, day);
   vec3 col = mix(horizon, zenith, pow(up, 0.6));
   col += pow(sdot, 350.0) * vec3(1.5, 1.2, 0.8) * day;
   col += pow(sdot, 6.0) * vec3(0.5, 0.35, 0.2) * day * 0.4;
