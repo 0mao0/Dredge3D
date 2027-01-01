@@ -2,7 +2,7 @@
 
 export const VIEW_KEYS = [
   "delta", "home", "sea", "dike", "pipe", "h3", "fill", "sub", "uwTerrain", "waterline", "ship", "t1",
-  "mountain", "beach", "coast", "offshore",
+  "mountain", "beach", "coast", "chongming", "hainan", "offshore",
 ] as const;
 export type ViewKey = (typeof VIEW_KEYS)[number];
 

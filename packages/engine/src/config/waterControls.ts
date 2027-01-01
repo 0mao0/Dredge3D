@@ -106,3 +106,84 @@ export function waterControl(scope: WaterScope, key: string): WaterControl | und
     (control) => control.scope === scope && control.key === key,
   );
 }
+
+/** 典型海岸场景的水域、波浪与地质联动预设（水上水色/浪高/水位 + 水下浑浊度/底质）。 */
+export interface CoastalScenePreset {
+  id: "chongming" | "hainan";
+  label: string;
+  water: {
+    level: number;
+    waveScale: number;
+    bodyColor: [number, number, number];
+    fresCap: number;
+    alphaFloor: number;
+    foam: number;
+  };
+  underwater: {
+    abs: number;
+    murk: number;
+    exposure: number;
+    shafts: number;
+    caustics: number;
+    snow: number;
+    tint: [number, number, number];
+  };
+  /** 水下底质泥沙混合度：0 = 洁净海边细白砂，1 = 冲积泥沙质淤泥。 */
+  sediment: number;
+}
+
+/** 崇明岛（黄蓝色水域、泥沙质地质、大浪）与海南岛（天蓝色水域、海边细砂、小浪）专属预设表。 */
+export const COASTAL_SCENE_PRESETS: Readonly<Record<CoastalScenePreset["id"], CoastalScenePreset>> = {
+  chongming: {
+    id: "chongming",
+    label: "崇明岛 · 黄蓝泥沙大浪",
+    water: {
+      level: 1.55,
+      waveScale: 2.15,
+      bodyColor: [0.30, 0.28, 0.17],
+      fresCap: 0.84,
+      alphaFloor: 0.44,
+      foam: 0.15,
+    },
+    underwater: {
+      abs: 1.45,
+      murk: 0.92,
+      exposure: 1.35,
+      shafts: 0.9,
+      caustics: 0.4,
+      snow: 0.85,
+      tint: [0.22, 0.28, 0.15],
+    },
+    sediment: 1.0,
+  },
+  hainan: {
+    id: "hainan",
+    label: "海南岛 · 天蓝海砂小浪",
+    water: {
+      level: 0.35,
+      waveScale: 0.42,
+      bodyColor: [0.032, 0.42, 0.68],
+      fresCap: 0.66,
+      alphaFloor: 0.38,
+      foam: 0.0,
+    },
+    underwater: {
+      abs: 0.58,
+      murk: 0.20,
+      exposure: 1.58,
+      shafts: 2.2,
+      caustics: 1.35,
+      snow: 0.22,
+      tint: [0.03, 0.48, 0.72],
+    },
+    sediment: 0.0,
+  },
+};
+
+/** 按视角键查找对应的海岸场景预设；非专属海岸视角返回 undefined。 */
+export function coastalScenePreset(viewKey: string): CoastalScenePreset | undefined {
+  if (viewKey === "chongming" || viewKey === "hainan") {
+    return COASTAL_SCENE_PRESETS[viewKey];
+  }
+  return undefined;
+}

@@ -426,16 +426,35 @@ czm_material czm_getMaterial(czm_materialInput input0) {
   float foamNear = 1.0 - smoothstep(1400.0, 2200.0, dist);
   float shoreMask = max(shore, dikeFoam);
   float foam = shoreMask * 0.5 * foamNear;
-  float crestFoam = u_fftOn * (spectrum.a * 0.20 + foamB * 0.08) * detail * foamNear;
+  // 小浪（< 0.7）收紧波峰沫，大浪（> 1.1）在陡峭高耸波峰绽放三频有机碎浪白帽（whitecaps）。
+  float calmAtten = smoothstep(0.35, 0.95, u_waveScale);
+  float crestFoam = u_fftOn * (spectrum.a * 0.20 + foamB * 0.08) * detail * foamNear * calmAtten;
+  float bigWave = smoothstep(1.05, 1.85, u_waveScale);
+  if (bigWave > 0.01 && foamNear > 0.01) {
+    float slopeMag = length(slope);
+    float peakMask = smoothstep(0.36, 1.15, surfH + spectrum.a * 0.45) * smoothstep(0.14, 0.46, slopeMag);
+    vec2 fp = mod(p, 2048.0);
+    float fMacro = seaNoise(fp * 0.095 + vec2(-0.28, 0.16) * t);
+    float fMid = seaNoise(fp * 0.290 + vec2(0.34, -0.22) * t);
+    float fFine = seaNoise(fp * 0.850 + vec2(-0.42, -0.30) * t);
+    float fineKeep = 1.0 - smoothstep(0.45, 3.2, footprint);
+    float lace = mix(fMacro * 0.6 + fMid * 0.4, fMacro * 0.34 + fMid * 0.38 + fFine * 0.28, fineKeep);
+    float cap = smoothstep(0.32, 0.72, peakMask * 0.80 + lace * 0.48) * peakMask;
+    crestFoam += cap * bigWave * 0.88 * detail * foamNear;
+  }
   foam += crestFoam + hullFoam * foamNear;
-  // 环境表面泡沫：默认 u_foam=0 关闭，用户主动在面板调大时才叠丝状风纹。
-  float envFoam = seaFoam(p, t, 1.0) * u_foam * foamNear;
+  // 环境表面泡沫：默认 u_foam=0 关闭，用户主动调大或大浪场景时叠纤细风生拉丝泡沫带。
+  float envFoam = seaFoam(p, t, detail) * u_foam * foamNear;
   foam += envFoam;
   // 2–6 km 只保留一道极淡的岸线亮边（6% 强度）：真实航拍里这个距离只剩这点亮度差，
   // 不再画离散泡沫形状，免得掠射时又变成条纹。
   foam += shoreMask * 0.06 * (1.0 - smoothstep(2000.0, 6000.0, dist));
-  vec3 foamColor = mix(vec3(0.84, 0.91, 0.92), vec3(0.95, 0.98, 0.98), clamp(hullFoam + crestFoam, 0.0, 1.0));
-  col = mix(col, foamColor, clamp(foam, 0.0, 0.68));
+  // 泥沙浑水区域的浪花保持洁白清脆且微带暖米白，清澈天蓝海域呈纯净亮白海盐泡沫。
+  float siltHint = smoothstep(0.08, 0.24, body.r);
+  vec3 baseFoamCol = mix(vec3(0.86, 0.92, 0.94), vec3(0.92, 0.91, 0.87), siltHint);
+  vec3 peakFoamCol = mix(vec3(0.97, 0.99, 0.99), vec3(0.97, 0.96, 0.93), siltHint);
+  vec3 foamColor = mix(baseFoamCol, peakFoamCol, clamp(hullFoam + crestFoam * 1.15, 0.0, 1.0));
+  col = mix(col, foamColor, clamp(foam, 0.0, 0.78));
   // 远景海天交融雾：以真实烘焙天球地平色为主，随距离与掠射角平滑溶入海平线，消除硬切断灰带。
   vec3 horizonDir = normalize((czm_inverseView * vec4(-eye, 0.0)).xyz + u_upWC * 0.06);
   vec3 hazeSky = mix(waterSoftEnvironment(horizonDir, 1.0), seaSkyColor(horizonDir, u_upWC), 0.15);

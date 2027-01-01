@@ -93,9 +93,12 @@ export type {
   SkySelectControl,
   SkyVisibleWhen,
 } from "./config/skyControls";
-export { UNDERWATER_CONTROLS, WATER_CONTROLS, WATER_GROUPS, waterControl } from "./config/waterControls";
+export {
+  COASTAL_SCENE_PRESETS, UNDERWATER_CONTROLS, WATER_CONTROLS, WATER_GROUPS,
+  coastalScenePreset, waterControl,
+} from "./config/waterControls";
 export type {
-  WaterColorControl, WaterControl, WaterGroup, WaterLevelControl,
+  CoastalScenePreset, WaterColorControl, WaterControl, WaterGroup, WaterLevelControl,
   WaterRangeControl, WaterScope, WaterSelectControl, WaterVisibleWhen,
 } from "./config/waterControls";
 export {

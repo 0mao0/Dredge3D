@@ -4,6 +4,8 @@ import type { HydrologyService } from "../core/hydrology";
 import type { SeaBedSource } from "../core/context";
 import { createWaterSurface, type WaterTunables } from "./water/surface";
 import { createFallbackFloor } from "./water/fallbackFloor";
+import { createUnderwaterEcology } from "./water/underwaterEcology";
+import { installUnderwaterCameraController } from "./water/underwaterCamera";
 import { addUnderwaterFX, type UnderwaterTunables } from "./water/underwater";
 import {
   clearUnderwaterDefaults, clearWaterDefaults,
@@ -24,6 +26,8 @@ export interface WaterLayer extends Layer {
   resetWaterParams(): WaterTunables;
   /** 恢复引擎默认并清空水下覆盖档。 */
   resetUnderwaterParams(): UnderwaterTunables;
+  /** 切换水下海底地质混合度：0 = 海南洁净海边细砂，0.5 = 默认混合砂，1 = 崇明泥沙质淤泥。 */
+  setBedSediment(mudMix: number): void;
   /** 相机是否入水：水下组的显隐门（同「天空坞点云才现」的做法）。 */
   isUnderwater(): boolean;
 }
@@ -63,20 +67,29 @@ export const waterLayer: LayerFactory = {
     ctx.hydrology = hydrology;
     // 验收用：让截图脚本能拿到实时潮位水面高程 waterZ（只进 __hs 汇总表，不加全局名）。
     debugNote("hydrology", hydrology);
-    // 滩面高程异步加载的窗口期（及纯引擎无滩面场景）垫一块砂底，避免进场一片黑，
-    // 同时作为无真滩面时的水下防穿底护栏，防止相机穿透砂底掉入深渊。
+    // 滩面高程异步加载的窗口期（及纯引擎无滩面场景）垫一块 3D 起伏浅海沙丘底，避免进场一片黑，
+    // 同时作为无真滩面时的水下防穿底护栏；并挂载本土水草（藨草）+ 天然礁石 + 上海近海银鳞鱼群。
     const fallbackFloor = createFallbackFloor(ctx.viewer, surface.getWaterZ, ctx.repo.scene().fallbackFloorRef);
+    const ecology = createUnderwaterEcology(ctx.viewer, fallbackFloor.getAnchor, ctx.repo.scene().fallbackFloorRef);
+    const bedElevAt = (lon: number, lat: number): number | null => {
+      const b = ctx.terrain?.bedAt(lon, lat);
+      if (b !== null && b !== undefined) return b * ctx.exaggeration;
+      return fallbackFloor.floorZ(lon, lat);
+    };
+    // 水下专属相机交互：入水自动接管（左键原地环视、右键水平漫游、滚轮精准推进、软顶棚防意外冲出海面），出水自动交还 Cesium 原生交互。
+    const uwCamera = installUnderwaterCameraController(
+      ctx.viewer,
+      () => hydrology.isOn(),
+      surface.getWaterZ,
+      bedElevAt,
+    );
     // bedElevAt：水下相机「滩面碰撞」用（Cesium 碰撞不认自绘图元，见 underwater.ts）；
-    // 滩面渲染高程＝原始高程×纵向放大，查询乘同一个倍率才对得上；无真滩面时回退到临时砂底高程。
+    // 滩面渲染高程＝原始高程×纵向放大，查询乘同一个倍率才对得上；无真滩面时回退到 3D 沙丘高程。
     const underwater = addUnderwaterFX(
       ctx.viewer,
       () => hydrology.isOn(),
       surface.getWaterZ,
-      (lon, lat) => {
-        const b = ctx.terrain?.bedAt(lon, lat);
-        if (b !== null && b !== undefined) return b * ctx.exaggeration;
-        return fallbackFloor.floorZ();
-      },
+      bedElevAt,
       () => ctx.skyEnvironment,
       // 同源波场：水下仰视与网格共用纹理/时钟/焦点（2026-12-05）。
       () => surface.getWaveSource(),
@@ -141,8 +154,14 @@ export const waterLayer: LayerFactory = {
       },
       resetUnderwaterParams() {
         underwater.setParams(underwaterEngineDefaults);
+        fallbackFloor.setSediment(0.5);
+        ecology.setSediment(0.5);
         clearUnderwaterDefaults();
         return underwater.getParams();
+      },
+      setBedSediment: (mudMix) => {
+        fallbackFloor.setSediment(mudMix);
+        ecology.setSediment(mudMix);
       },
       isUnderwater: () => isUnderwater(),
       /** 拆卸后停止依赖水面开关的环境更新，其他图层同步恢复非水下着色。 */
@@ -150,7 +169,9 @@ export const waterLayer: LayerFactory = {
         offTimeReady();
         timeUnsub?.();
         offUnderwaterFlag();
+        uwCamera.dispose();
         underwater.dispose();
+        ecology.dispose();
         fallbackFloor.dispose();
         surface.dispose();
         ctx.hydrology = null;

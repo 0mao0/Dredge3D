@@ -65,6 +65,26 @@ vec3 uwBedSediment(vec2 p, float depth) {
        * (1.0 + 0.20 * ridgeShade + 0.24 * grains);
 }
 
+// 按地质类型插值的水下底质：
+// mudMix = 0.0 为海南岛洁净海边细白/浅金砂（清晰沙纹、高反射亮砂）；
+// mudMix = 0.5 为默认示范海域混合砂底；
+// mudMix = 1.0 为崇明岛长江口泥沙质淤泥底（灰黄褐粉砂淤泥斑块、缓起伏泥纹）。
+vec3 uwBedSedimentTyped(vec2 p, float depth, float mudMix) {
+  vec3 base = uwBedSediment(p, depth);
+  float m = clamp(mudMix, 0.0, 1.0);
+  if (abs(m - 0.5) < 0.005) return base;
+  float patchN = sandNoise(p * 0.14) * 0.65 + sandNoise(p * 0.45) * 0.35;
+  float fineGrain = (sandNoise(p * 2.8) - 0.5) * 0.14;
+  // 海南洁净海边细砂：明亮暖白珊瑚/石英细砂，受焦散照射通透耀眼
+  vec3 cleanBeachSand = mix(vec3(0.82, 0.80, 0.68), vec3(0.92, 0.89, 0.78), patchN) * (0.94 + fineGrain);
+  // 崇明泥沙质淤泥：灰黄褐长江口沉积泥沙与深色淤泥斑块
+  vec3 siltMud = mix(vec3(0.36, 0.33, 0.23), vec3(0.56, 0.49, 0.34), patchN) * (0.90 + fineGrain * 0.6);
+  float beachW = clamp((0.5 - m) * 2.0, 0.0, 1.0);
+  float mudW = clamp((m - 0.5) * 2.0, 0.0, 1.0);
+  vec3 outCol = mix(base, base * 0.45 + cleanBeachSand * 0.72, beachW);
+  return mix(outCol, base * 0.35 + siltMud * 0.78, mudW);
+}
+
 // 滩面湿面分带（2026-12-06 视觉批②，借 granular/02 毛细 fringe 口径）。
 // rise＝滩面高程减水面（米，>0 为露滩）；hw＝本潮周期高潮与当前水面的落差。
 // 湿带只作用水上相机的露滩像素；水下砂色本来即"湿"口径，不走这里。

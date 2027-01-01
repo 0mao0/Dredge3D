@@ -9,10 +9,13 @@ import { makeWaterAxis } from "../../core/waterModel";
 import { patchArcGisTilemapAvailability } from "../../core/arcgisTerrain";
 import { computePhysicalSunLight } from "../../core/sunLighting";
 import { SKY_CONTROLS } from "../../config/skyControls";
-import { FALLBACK_FLOOR_DEPTH } from "./fallbackFloor";
+import { COASTAL_SCENE_PRESETS, coastalScenePreset } from "../../config/waterControls";
+import { SAND_GLSL } from "../../core/sandGlsl";
+import { FALLBACK_FLOOR_DEPTH, fallbackSeabedOffset } from "./fallbackFloor";
+import { clampUnderwaterAltitude } from "./underwaterCamera";
 import { DEFAULT_MAP_TUNABLES, MAP_PROVIDERS, clampMapTunables } from "../map";
 import { configureWaterFrame, WATER_RECT, WATER_SIZE, waterMeters, waterSagittaLift } from "./mesh";
-import { waterFragment } from "./shaders";
+import { WATER_VERTEX, waterFragment } from "./shaders";
 import { UNDERWATER_SOURCE } from "./underwater";
 
 describe("water shader assembly without dikes", () => {
@@ -69,9 +72,8 @@ describe("ocean solar time, mesh budget and render quality", () => {
 
   it("keeps deep-water display encoding continuous across the underwater horizon and guards fallback floor depth", () => {
     expect(FALLBACK_FLOOR_DEPTH).toBe(8);
-    expect(UNDERWATER_SOURCE).toContain("vec3 farCol = uwFarDisplay(color, waterPath, sunHeight);");
-    expect(UNDERWATER_SOURCE).toContain("float surfTrans = clamp(max(transmittance.g, transmittance.b), 0.0, 1.0);");
-    expect(UNDERWATER_SOURCE).toContain("return mix(farCol, surfCol, clamp(surfaceVis, 0.0, 1.0));");
+    expect(UNDERWATER_SOURCE).toContain("vec3 uwEncodeLinear(vec3 lin)");
+    expect(UNDERWATER_SOURCE).toContain("body = uwEncodeLinear(body * u_exposure * 1.08);");
   });
 
   it("includes mountain, beach, coast and offshore preset views", () => {
@@ -307,12 +309,88 @@ describe("ocean solar time, mesh budget and render quality", () => {
     expect(ctrlSrc).toContain('"tyndallStrength"');
   });
 
-  it("renders caustic-driven 24-step underwater light shafts and hollow refractive bubbles", () => {
-    expect(UNDERWATER_SOURCE).toContain("const int STEPS = 24;");
+  it("renders caustic-driven 32-step underwater light shafts and hollow refractive bubbles", () => {
+    expect(UNDERWATER_SOURCE).toContain("const int STEPS = 32;");
     expect(UNDERWATER_SOURCE).toContain("vec3 depthSpec = exp(-UW_K_EXT * u_abs * depthAtP * 0.78);");
     expect(UNDERWATER_SOURCE).toContain("void uwApplyBubblesAndSnow(");
     expect(UNDERWATER_SOURCE).toContain("vec3 tirRim =");
     expect(UNDERWATER_SOURCE).toContain("float specPrimary =");
     expect(UNDERWATER_SOURCE).toContain("float oblate =");
+  });
+
+  it("shapes big-wave crests asymmetrically and renders three-band whitecaps instead of blurry foam blobs", () => {
+    const frag = waterFragment(0);
+    expect(WATER_VERTEX).toContain("waterShapeHeight(rawH, u_waveScaleV)");
+    expect(frag).toContain("waterShapeHeight(wave.x + fftHeightRaw(p) * wave.w * u_waveScale, u_waveScale)");
+    expect(frag).toContain("float bigWave = smoothstep(1.05, 1.85, u_waveScale);");
+    expect(frag).toContain("float siltHint = smoothstep(0.08, 0.24, body.r);");
+    expect(frag).toContain("vec2 q = mod((wf * p) * vec2(0.42, 1.85), 2048.0);");
+  });
+
+  it("defines distinct Chongming (yellow-blue silt big waves) and Hainan (sky-blue beach sand calm waves) coastal scenes", () => {
+    expect(VIEW_KEYS).toContain("chongming");
+    expect(VIEW_KEYS).toContain("hainan");
+    expect(SAND_GLSL).toContain("vec3 uwBedSedimentTyped(vec2 p, float depth, float mudMix)");
+
+    const cm = coastalScenePreset("chongming");
+    const hn = coastalScenePreset("hainan");
+    expect(cm).toBe(COASTAL_SCENE_PRESETS.chongming);
+    expect(hn).toBe(COASTAL_SCENE_PRESETS.hainan);
+    expect(coastalScenePreset("sea")).toBeUndefined();
+
+    // 崇明岛：泥沙黄蓝大浪；海南岛：天蓝海砂小浪
+    expect(cm!.water.waveScale).toBeGreaterThan(1.8);
+    expect(cm!.water.bodyColor[0]).toBeGreaterThan(cm!.water.bodyColor[2]);
+    expect(cm!.sediment).toBe(1.0);
+
+    expect(hn!.water.waveScale).toBeLessThan(0.6);
+    expect(hn!.water.bodyColor[2]).toBeGreaterThan(hn!.water.bodyColor[0] * 10);
+    expect(hn!.sediment).toBe(0.0);
+  });
+
+  it("enhances underwater lighting with dual-scale god rays, chromatic caustics, and warm-near/blue-far depth gradient", () => {
+    expect(UNDERWATER_SOURCE).toContain("float macroCurtain =");
+    expect(UNDERWATER_SOURCE).toContain("float topGlow = 1.0 + 1.15 * exp(-depthAtP * 0.48);");
+    expect(UNDERWATER_SOURCE).toContain("vec3 uwSeabedCausticsGain(");
+    expect(UNDERWATER_SOURCE).toContain("vec3 effectiveExt = kExt * mix(vec3(0.46, 0.78, 0.88), vec3(1.0), smoothstep(2.0, 14.0, rayLen));");
+  });
+
+  it("sculpts bounded 3D seabed dunes and attaches native seagrass, coastal rocks, and mullet fish schools", () => {
+    let minH = Infinity;
+    let maxH = -Infinity;
+    for (let x = -120; x <= 120; x += 8) {
+      for (let y = -120; y <= 120; y += 8) {
+        const h = fallbackSeabedOffset(x, y);
+        minH = Math.min(minH, h);
+        maxH = Math.max(maxH, h);
+      }
+    }
+    // 起伏明显且严格保持在水面下方安全距离内（不穿出水面）
+    expect(maxH - minH).toBeGreaterThan(2.0);
+    expect(maxH).toBeLessThan(FALLBACK_FLOOR_DEPTH - 3.5);
+    expect(minH).toBeGreaterThanOrEqual(-1.2);
+
+    const ecoSrc = readFileSync(fileURLToPath(new URL("./underwaterEcology.ts", import.meta.url)), "utf8");
+    expect(ecoSrc).toContain('grassPrim.id = "uw-seagrass"');
+    expect(ecoSrc).toContain('rockPrim.id = "uw-rocks"');
+    expect(ecoSrc).toContain("prim.id = `uw-fish-${idx}`");
+    expect(ecoSrc).toContain("vec3 sss =");
+  });
+
+  it("eliminates double-gamma hazy washout by decoding scene color into linear space before single sRGB encode", () => {
+    expect(UNDERWATER_SOURCE).toContain("vec3 origLin = pow(max(origTex.rgb, vec3(0.0)), vec3(2.2));");
+    expect(UNDERWATER_SOURCE).toContain("vec3 uwEncodeLinear(vec3 lin)");
+    expect(UNDERWATER_SOURCE).not.toContain("uwFarDisplay(");
+    expect(UNDERWATER_SOURCE).not.toContain("uwSurfaceDisplay(");
+    expect(UNDERWATER_SOURCE).toContain("const float UW_VEIL = 0.09;");
+  });
+
+  it("clamps underwater camera altitude below surface ceiling unless explicitly surfacing", () => {
+    // 常规拖拽/滚轮时严禁冲出海面（顶棚 = waterZ - 0.45）
+    expect(clampUnderwaterAltitude(3.5, 2.25, -5.75, false)).toBeCloseTo(1.8, 3);
+    // 严禁钻入海底下方（底棚 = bedZ + 0.9）
+    expect(clampUnderwaterAltitude(-9.0, 2.25, -5.75, false)).toBeCloseTo(-4.85, 3);
+    // 主动上浮破水模式允许越过水面
+    expect(clampUnderwaterAltitude(3.5, 2.25, -5.75, true)).toBeCloseTo(3.5, 3);
   });
 });
