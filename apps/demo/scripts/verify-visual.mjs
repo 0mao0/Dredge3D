@@ -84,8 +84,10 @@ const GOLDEN_VIEWS = [
   { id: "coast-default", label: "海边·默认 08:48 / Esri", cam: "coast", map: true, provider: "esri-imagery", waitMs: 14000 },
   { id: "coast-0700", label: "海边·07:00 / Esri", cam: "coast", map: true, hour: 7, provider: "esri-imagery", waitMs: 9000 },
   { id: "coast-amap", label: "海边·07:00 / 高德卫星", cam: "coast", map: true, hour: 7, provider: "amap-imagery", waitMs: 9000 },
+  { id: "coast-sunset", label: "海边·17:36 夕阳 / Esri", cam: "coast", map: true, hour: 17.6, provider: "esri-imagery", waitMs: 9000 },
   { id: "offshore", label: "海上·黄海外海", cam: "offshore", map: true, provider: "esri-imagery", waitMs: 10000 },
   { id: "sea", label: "默认站点·示例海域海面", cam: "sea", map: false, waitMs: 5000 },
+  { id: "ship", label: "默认站点·外海锚位作业船", cam: "ship", map: false, waitMs: 6000 },
   { id: "sub", label: "默认站点·示例海域水下", cam: "sub", map: false, waitMs: 5000 },
   { id: "uwTerrain", label: "默认站点·示例海域海底", cam: "uwTerrain", map: false, waitMs: 5000 },
 ];
@@ -202,8 +204,11 @@ async function applyView(view) {
     const cam = scene.cameras[v.cam];
     const deg2rad = Math.PI / 180;
     const ctl = viewer.scene.screenSpaceCameraController;
-    const height = v.height !== undefined ? v.height : cam.destination[2];
-    const isSub = height <= 1.0;
+    const rawHeight = v.height !== undefined ? v.height : cam.destination[2];
+    const isSub = rawHeight <= 1.0;
+    const waterZ = handle.ctx.hydrology?.waterZ?.() ?? 0.0;
+    // 水线/水下及入水过渡帧（≤ 2m）按实时海面 waterZ 偏移，确保精准落在水面上方、水线与水下。
+    const height = rawHeight <= 2.0 ? waterZ + rawHeight : rawHeight;
     ctl.enableCollisionDetection = !isSub;
     ctl.minimumZoomDistance = isSub ? -20000 : 1.5;
     if (v.map !== undefined) handle.layers.setVisible("map", v.map);
@@ -227,17 +232,33 @@ async function applyView(view) {
     });
   }, view);
 
-  // 等待瓦片加载完成或超时，再额外稳定 600ms 让纹理上传完成。
-  await page.evaluate(async (waitMs) => {
-    const handle = window.__demoHandle || window.__dredge3d;
-    const viewer = handle.viewer;
-    const start = performance.now();
-    while (performance.now() - start < waitMs) {
-      if (viewer.scene.globe.tilesLoaded) break;
-      await new Promise((r) => setTimeout(r, 250));
-    }
-    await new Promise((r) => setTimeout(r, 600));
-  }, view.waitMs);
+  // 先让新机位至少渲染数帧触发瓦片队列刷新，避免误读上一机位残留的 tilesLoaded === true；
+  // 需连续两次采样均 tilesLoaded 才提前结束，再额外稳定 600ms 让纹理上传完成。
+  await page.evaluate(
+    async ({ waitMs, needMap }) => {
+      const handle = window.__demoHandle || window.__dredge3d;
+      const viewer = handle.viewer;
+      const raf = () => new Promise((r) => requestAnimationFrame(r));
+      await raf();
+      await raf();
+      await raf();
+      const start = performance.now();
+      const minWait = needMap ? 2000 : 500;
+      let stableHits = 0;
+      while (performance.now() - start < waitMs) {
+        const elapsed = performance.now() - start;
+        if (elapsed >= minWait && viewer.scene.globe.tilesLoaded) {
+          stableHits++;
+          if (stableHits >= 2) break;
+        } else {
+          stableHits = 0;
+        }
+        await new Promise((r) => setTimeout(r, 250));
+      }
+      await new Promise((r) => setTimeout(r, 600));
+    },
+    { waitMs: view.waitMs, needMap: Boolean(view.map) },
+  );
 }
 
 /** 读取当前相机六参数、tilesLoaded 与 1 秒内的 FPS。 */

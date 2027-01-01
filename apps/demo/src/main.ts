@@ -65,9 +65,9 @@ function renderCameraPanel(handle: EngineHandle): void {
   });
 }
 
-// 作业船模型图层：模型长轴沿局部 +X，放大 1.5 倍后长约 66m。
-// 模型原点在船身中部，船身浮筒底部约在局部 Z=-2.6，下方延伸的水下绞刀梯至局部 Z=-10.8；
-// 放置高度 1.5m 使红漆船底没入水下、绿船壳吃水线贴合海面，水下绞刀/桩靴自然位于水体中。
+// 作业船模型图层：放大 1.5 倍后全长约 62m。
+// marine=true 时 height 为相对实时海面 waterZ 的高程偏移：-0.45m 使红漆船底实沉水下 ~1.1m、
+// 露出恰当红漆吃水带与干舷、船尾蓝色浮筒半浸水面，波谷经过也不会悬空。
 const vesselLayer = createAssetLayerFactory({
   id: "vessel-dredger",
   type: "glb",
@@ -77,11 +77,20 @@ const vesselLayer = createAssetLayerFactory({
   params: {
     lon: 134.2011,
     lat: 18.5186,
-    height: 1.5,
+    height: -0.45,
     heading: -45,
     pitch: 0,
     roll: 0,
     scale: 1.5,
+    // 原生 Model + 海工着色器 + 浮体交互：接触阴影、柔和碎浪水线与波浪倒影。
+    marine: true,
+    axisMeters: [28.5, 9.6, -1.2],
+    footprint: [4.0, 18.8, 1.8],
+    colors: [
+      [0.32, 0.075, 0.06],
+      [0.08, 0.19, 0.125],
+      [0.44, 0.48, 0.5],
+    ],
   },
 });
 
@@ -115,7 +124,10 @@ async function boot(): Promise<void> {
     project: projectJson as unknown as ProjectManifest,
     extraCoreLayers: [mapLayer, vesselLayer],
   });
-  // 底图与各图层默认可见（右侧对应复选框初始均为勾选状态）；如需纯净海面可手动取消勾选或点击对应视角按钮。
+  // 默认视图为纯海域 sea 时初始关闭底图，避免首屏前几秒纯蓝占位卡顿；切到山区/沙滩等自动开启。
+  if ((sceneJson.defaultView ?? "sea") === "sea") {
+    handle.layers.setVisible("map", false);
+  }
   mountFpsStats(handle);
   renderCameraPanel(handle);
   renderPanel(handle);

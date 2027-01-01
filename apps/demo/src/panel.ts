@@ -72,7 +72,11 @@ export function renderPanel(handle: EngineHandle): void {
     opts?: { map?: boolean; duration?: number },
   ): void => {
     const ctl = handle.viewer.scene.screenSpaceCameraController;
-    const isSub = cam.destination[2] <= 1.0;
+    const rawZ = cam.destination[2];
+    const isSub = rawZ <= 1.0;
+    const waterZ = handle.ctx.hydrology?.waterZ?.() ?? 0.0;
+    // 水线及水下机位以实时海面 waterZ 为基准，确保任意潮位/安全基线下均精准落到水线或水下。
+    const targetZ = isSub ? waterZ + rawZ : rawZ;
     ctl.enableCollisionDetection = !isSub;
     ctl.minimumZoomDistance = isSub ? -20000 : 1.5;
     if (opts?.map !== undefined) {
@@ -80,7 +84,7 @@ export function renderPanel(handle: EngineHandle): void {
       refreshAll();
     }
     handle.viewer.camera.flyTo({
-      destination: Cesium.Cartesian3.fromDegrees(cam.destination[0], cam.destination[1], cam.destination[2]),
+      destination: Cesium.Cartesian3.fromDegrees(cam.destination[0], cam.destination[1], targetZ),
       orientation: {
         heading: Cesium.Math.toRadians(cam.heading),
         pitch: Cesium.Math.toRadians(cam.pitch),
@@ -599,8 +603,10 @@ export function renderPanel(handle: EngineHandle): void {
 
   // ---- 右下关键视角条：点击从当前视角 flyTo 过去 ----
   const VIEW_ORDER = ["mountain", "beach", "coast", "offshore", "sea", "ship", "waterline", "sub", "uwTerrain"] as const;
-  // 夕阳西下机位＋联动时刻：白天时刻点夕阳只会看到蓝天，故同时把时刻拨到昏前。
+  // 夕阳西下机位＋联动时刻：白天时刻点夕阳只会看到蓝天，故同时把时刻拨到昏前；
+  // 切回其他常规白天视角时，若当前停留在夕阳时刻则自动恢复默认正午 12:00。
   const SUNSET_HOUR = 18;
+  const DEFAULT_HOUR = sceneContent.demo.hourLocal;
   const SUNSET_CAM = { destination: [134.196, 18.512, 8], heading: 286, pitch: 2, roll: 0 };
   const viewBar = document.createElement("div");
   viewBar.id = "views";
@@ -609,9 +615,12 @@ export function renderPanel(handle: EngineHandle): void {
     const btn = document.createElement("button");
     btn.type = "button";
     btn.textContent = sceneContent.viewNames[key] ?? key;
-    // 山区/沙滩/海边/海上为真实山海区域，需开启卫星底图并给稍长飞行时长；示例海域低空视角关闭底图保持海面纯净。
+    // 山区/沙滩/海边/海上为真实山海区域，需开启卫星底图；示例海域低空视角关闭底图保持海面纯净。
     const showMap = key === "mountain" || key === "beach" || key === "coast" || key === "offshore";
-    btn.addEventListener("click", () => flyToCamera(cam, { map: showMap, duration: showMap ? 2.4 : 1.6 }));
+    btn.addEventListener("click", () => {
+      if (Math.abs(Number(hourInput.value) - SUNSET_HOUR) < 0.05) applyHour(DEFAULT_HOUR);
+      flyToCamera(cam, { map: showMap, duration: showMap ? 1.4 : 1.2 });
+    });
     viewBar.append(btn);
   }
   const sunsetBtn = document.createElement("button");
