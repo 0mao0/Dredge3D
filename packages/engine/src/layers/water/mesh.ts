@@ -119,13 +119,17 @@ export function buildWaterMesh(focus: Cesium.Cartesian2): Cesium.Geometry {
     const sLat = Math.sin(lat);
     // WGS84 椭球面法线与位置：gamma = sqrt(a^2 cos^2(lat) + b^2 sin^2(lat)) 仅随行变化
     const invGamma = 1 / Math.sqrt(rx2 * cLat * cLat + rz2 * sLat * sLat);
-    const rowLift = rowSpan2[y] / (8 * EARTH_RADIUS_M) * 1.25;
+    // 靠近网格边缘的最后 3 圈顶点将弦高抬升平滑衰减归 0，且总抬升对称封顶，防止外缘大三角形越过地平线露出台阶。
+    const rowEdgeFade = Math.min(1, Math.min(y, nyCount - 1 - y) / 3);
     const stY = ys[y] * invSizeY;
     for (let x = 0; x < nxCount; x++) {
       const cLon = cosLon[x];
       const sLon = sinLon[x];
+      const colEdgeFade = Math.min(1, Math.min(x, nxCount - 1 - x) / 3);
+      const edgeFade = Math.min(rowEdgeFade, colEdgeFade);
+      const lift = Math.min(((rowSpan2[y] + colSpan2[x]) / (8 * EARTH_RADIUS_M)) * 1.25 * edgeFade, 2.2);
       // 顶点高度＝基准 0.08m ＋ 行列球面弦高补偿（近区可忽略，远区托起大三角形中腹）。
-      const hv = h + rowLift + colSpan2[x] / (8 * EARTH_RADIUS_M) * 1.25;
+      const hv = h + lift;
       const rHoriz = (rx2 * invGamma + hv) * cLat;
       const pz = (rz2 * invGamma + hv) * sLat;
       positions[pOff] = rHoriz * cLon;

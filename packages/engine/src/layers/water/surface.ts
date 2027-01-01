@@ -76,13 +76,15 @@ export function createWaterSurface(ctx: LayerContext) {
   let atOriginSite = true;
   const waterZ = () => (levelOverride ?? SEA_LEVEL + tideState.delta);
   /**
-   * 对外生效水位：默认站点（示例海域）严格使用真实潮位/手动水位；
-   * 外部真实山海区（非默认站点）在未手动锁水位时抬高安全基线，
-   * 避免低潮时波谷穿破 ArcGIS 3D 地形海面（实测地形海面约 +0.15~+0.24m）露出底图绿斑。
+   * 对外生效水位：
+   * - 手动锁定水位或存在工程床面（默认站点且已挂 bedSource）时，严格使用真实潮位/手动水位；
+   * - 无工程床面的开阔海域（含纯海域 Demo 默认站点、及外部真实山海区），抬高安全基线，
+   *   防止退潮或波谷穿破 z=0 椭球地球面 / ArcGIS 地形海面，露出大块 #0a4b60 死色底板或底图绿斑。
    */
   const effectiveWaterZ = (): number => {
     const base = waterZ();
-    if (atOriginSite || levelOverride !== null) return base;
+    if (levelOverride !== null) return base;
+    if (atOriginSite && bedSource !== null) return base;
     return Math.max(base, 1.65 * Math.max(waveScale, 0.5) + 0.6);
   };
   const focus = new Cesium.Cartesian2(...waterMeters(sceneContent.waveFocus.lon, sceneContent.waveFocus.lat));
@@ -108,12 +110,13 @@ export function createWaterSurface(ctx: LayerContext) {
         u_mPerSt: WATER_SIZE, u_focus: focus, u_waveTime: 0, u_waveScale: 1,
         u_upWC: ctx.skyEnvironment?.up ?? Cesium.Cartesian3.normalize(Cesium.Cartesian3.fromDegrees(sceneContent.site.origin.lon, sceneContent.site.origin.lat), new Cesium.Cartesian3()),
         // 清澈深海蓝青体色，保留开阔海域通透感；环境表面泡沫默认关闭以免低频噪声成灰斑。
-        u_bodyColor: new Cesium.Cartesian3(0.014, 0.185, 0.265),
+        u_bodyColor: new Cesium.Cartesian3(0.012, 0.195, 0.295),
         u_fresCap: 0.68, u_alphaFloor: 0.36, u_seaZ: SEA_LEVEL, u_underwater: 0,
         u_foam: 0.0,
         u_nm: baked, u_fftOn: 0, u_normalTile: 512,
         u_texH: placeholder, u_fftDisp: 0,
         u_environment: placeholder, u_environmentOn: 0, u_sunMapReady: 0,
+        u_sunColor: new Cesium.Cartesian3(1, 0.96, 0.88),
         u_rect: new Cesium.Cartesian4(WATER_RECT.west, WATER_RECT.south, WATER_RECT.east, WATER_RECT.north),
         u_hmap: placeholder,
         u_hBounds: new Cesium.Cartesian4(0, 0, 0.001, 0.001), u_hRange: new Cesium.Cartesian2(-30, -30),
@@ -218,6 +221,18 @@ export function createWaterSurface(ctx: LayerContext) {
       material.uniforms.u_environment = environment.texture;
       material.uniforms.u_environmentOn = envEnabled ? 1 : 0;
     } else material.uniforms.u_environmentOn = 0;
+    // 与天空/云层共享同一物理太阳光色，避免水面太阳波光色温割裂。
+    const sunCol = material.uniforms.u_sunColor as Cesium.Cartesian3;
+    const physSun = environment?.sunColor;
+    if (physSun) {
+      sunCol.x = physSun.x;
+      sunCol.y = physSun.y;
+      sunCol.z = physSun.z;
+    } else {
+      sunCol.x = 1;
+      sunCol.y = 0.96;
+      sunCol.z = 0.88;
+    }
     const hull = ctx.vessel?.shaftOccluder?.() ?? null;
     material.uniforms.u_hullActive = hull ? 1 : 0;
     if (hull) {

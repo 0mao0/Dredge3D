@@ -16,6 +16,16 @@ uniform float u_fftDisp;
 float fftHeightRaw(vec2 p) {
   return texture(u_texH, fract(p / ${FFT_L.toFixed(1)})).r * u_fftDisp;
 }
+// 斯托克斯大浪非对称轮廓整形：小浪/常浪（scale <= 1）原样通过，
+// 大浪（scale > 1）波峰尖挺抬升、波谷宽平软封顶，既符合近岸物理大浪形态，
+// 又防止大浪波谷深陷跌穿海岸地形基准面。
+float waterShapeHeight(float rawH, float scale) {
+  float big = clamp(scale - 1.0, 0.0, 2.0);
+  if (big <= 0.001) return rawH;
+  if (rawH >= 0.0) return rawH * (1.0 + 0.16 * big);
+  float trough = rawH / (1.0 + abs(rawH) * 1.45);
+  return mix(rawH, trough, clamp(big, 0.0, 1.0));
+}
 `;
 
 /** 水面两侧使用相同的谱斜率与米制短波相位。 */
@@ -52,8 +62,9 @@ ${FFT_DISPLACE_GLSL}
 void main() {
   vec4 wave = waterSurface(st * u_sizeV, u_focusV, u_waveTimeV, u_waveScaleV);
   vec4 p = czm_translateRelativeToEye(position3DHigh, position3DLow);
-  // 位移＝潮位＋解析波＋低通谱波（同窗同倍率）；logDepth 必须在位移之后写。
-  p.xyz += normal * (u_seaZ + wave.x + fftHeightRaw(st * u_sizeV) * wave.w * u_waveScaleV);
+  // 位移＝潮位＋斯托克斯整形（解析波＋低通谱波）；logDepth 必须在位移之后写。
+  float rawH = wave.x + fftHeightRaw(st * u_sizeV) * wave.w * u_waveScaleV;
+  p.xyz += normal * (u_seaZ + waterShapeHeight(rawH, u_waveScaleV));
   v_positionEC = (czm_modelViewRelativeToEye * p).xyz;
   v_normalEC = czm_normal * normal;
   v_st = st;
@@ -77,6 +88,7 @@ uniform float u_normalTile;
 uniform sampler2D u_environment;
 uniform float u_environmentOn;
 uniform float u_sunMapReady;
+uniform vec3 u_sunColor;
 uniform vec3 u_upWC;
 uniform vec3 u_bodyColor;
 uniform float u_fresCap;
@@ -114,21 +126,21 @@ vec3 waterEnvironment(vec3 direction) {
   if (u_environmentOn < 0.5) return seaSkyColor(direction, u_upWC);
   return texture(u_environment, waterSkyUV(direction)).rgb;
 }
-// 远海粗糙度柔化环境反射：近景保持单次采样，中远景用宽核滤波打散锐利云块并混入解析天光。
+// 远海与微面粗糙度柔化环境反射：全距离以微面宽核柔化硬云边（杜绝水面上锯齿状脏灰云斑），
+// 远景随粗糙度加宽滤波核并轻混解析天光。
 vec3 waterSoftEnvironment(vec3 direction, float rough) {
   if (u_environmentOn < 0.5) return seaSkyColor(direction, u_upWC);
-  if (rough < 0.02) return waterEnvironment(direction);
   vec2 uv = waterSkyUV(direction);
   // 仰角略抬离地平底行，避免采样到环境图底部的浑浊灰带。
   uv.y = clamp(uv.y - 0.035 * rough, 0.0, 1.0);
-  float radius = 0.012 + 0.085 * rough;
+  float radius = 0.016 + 0.082 * rough;
   vec3 acc = texture(u_environment, uv).rgb * 0.28;
   acc += texture(u_environment, clamp(uv + vec2(radius, 0.0), 0.0, 1.0)).rgb * 0.18;
   acc += texture(u_environment, clamp(uv - vec2(radius, 0.0), 0.0, 1.0)).rgb * 0.18;
-  acc += texture(u_environment, clamp(uv + vec2(0.0, radius * 0.6), 0.0, 1.0)).rgb * 0.18;
-  acc += texture(u_environment, clamp(uv - vec2(0.0, radius * 0.6), 0.0, 1.0)).rgb * 0.18;
+  acc += texture(u_environment, clamp(uv + vec2(0.0, radius * 0.65), 0.0, 1.0)).rgb * 0.18;
+  acc += texture(u_environment, clamp(uv - vec2(0.0, radius * 0.65), 0.0, 1.0)).rgb * 0.18;
   vec3 analytic = seaSkyColor(direction, u_upWC);
-  return mix(acc, analytic, rough * 0.58);
+  return mix(acc, analytic, 0.16 + rough * 0.20);
 }
 // 逐波过滤：当一个像素跨过半个周期时移除该分量，避免掠射角下的锯齿。
 vec2 capillarySlope(vec2 k, float phase, float strength) {
@@ -208,19 +220,20 @@ vec4 waterHullInteraction(
   // 接触阴影 AO：紧贴浮体吃水线外侧遮挡天空半球光，让结构稳重压入海水
   contactAo = (1.0 - smoothstep(0.0, 10.0, distM)) * smoothstep(-3.5, 0.5, sdf + 3.5);
 
-  // 吃水线动态拍浪泡沫：随实时波高 surfH 断续翻涌，多频噪声打碎边缘防生硬线框
-  float lapWidth = clamp(2.0 + surfH * 1.15, 1.1, 3.2);
-  float band = (1.0 - smoothstep(0.0, lapWidth, distM)) * smoothstep(-0.9, 0.25, sdf + 0.9);
+  // 吃水线动态拍浪泡沫：仅在船壳紧邻外侧按多频有机碎浪断续浮现，绝不画成连续几何白线框。
+  float lapWidth = clamp(0.85 + surfH * 0.45, 0.45, 1.35);
+  float band = (1.0 - smoothstep(0.0, lapWidth, distM)) * smoothstep(-0.25, 0.12, sdf);
   if (band > 0.005) {
-    float n1 = seaNoise(p * 0.48 + vec2(t * 0.42, -t * 0.30));
-    float n2 = seaNoise(p * 1.55 + vec2(-t * 0.72, t * 0.58));
-    float n3 = seaNoise(p * 3.40 + vec2(t * 0.92, t * 0.48));
-    float edgeFade = 1.0 - distM / lapWidth;
-    float lace = smoothstep(0.38, 0.80, n1 * 0.38 + n2 * 0.38 + n3 * 0.24 + edgeFade * 0.36);
-    contactFoam = band * lace * (0.46 + 0.30 * clamp(surfH + 0.5, 0.0, 1.0));
+    float n1 = seaNoise(p * 0.85 + vec2(t * 0.36, -t * 0.28));
+    float n2 = seaNoise(p * 2.15 + vec2(-t * 0.65, t * 0.52));
+    float n3 = seaNoise(p * 4.80 + vec2(t * 0.88, t * 0.44));
+    float breakMask = smoothstep(0.46, 0.84, n1 * 0.45 + n2 * 0.35 + n3 * 0.20);
+    float edgeFade = pow(1.0 - distM / lapWidth, 1.6);
+    float lace = breakMask * edgeFade;
+    contactFoam = band * lace * (0.20 + 0.16 * clamp(surfH + 0.5, 0.0, 1.0));
     vec2 outDir = normalize(shipM + vec2(1e-4));
-    float ring = sin(distM * 3.4 - t * 3.8 + n1 * 2.4) * exp(-distM * 0.55);
-    hullSlope = outDir * ring * 0.042 * band;
+    float ring = sin(distM * 3.8 - t * 3.6 + n1 * 2.4) * exp(-distM * 0.75);
+    hullSlope = outDir * ring * 0.032 * band;
   }
 
   // 波浪扰动的通用浮体倒影：由 u_hullAxis / u_hullBox / u_hullColor0..2 驱动，无特定船型写死
@@ -251,16 +264,15 @@ czm_material czm_getMaterial(czm_materialInput input0) {
   float t = u_waveTime;
   float dist = length(input0.positionToEyeEC);
   vec4 wave = waterSurface(p, u_focus, t, u_waveScale);
-  // 位移后的水面高度：解析波＋低通谱波（同窗同倍率）。堤切、水深、浅滩泡沫
-  // 全用这个高度，与顶点几何一致——否则堤脚水线会飘离真实波面 ±0.3 m。
-  float surfH = wave.x + fftHeightRaw(p) * wave.w * u_waveScale;
+  // 位移后的水面高度：与顶点着色器走同一斯托克斯整形，确保堤切、水深、浪尖白沫严格对齐几何。
+  float surfH = waterShapeHeight(wave.x + fftHeightRaw(p) * wave.w * u_waveScale, u_waveScale);
   vec3 up = normalize((czm_inverseView * vec4(input0.normalEC, 0.0)).xyz);
   vec3 east = normalize(cross(vec3(0.0, 0.0, 1.0), up));
   vec3 north = normalize(cross(up, east));
   float footprint = max(length(dFdx(p)), length(dFdy(p)));
-  float detail = 1.0 - smoothstep(1.5, 16.0, footprint);
-  // 远海次像素粗糙度：随像素足迹与距离增长，用于柔化锐利云倒影并抑制灰带。
-  float farRough = clamp(max(smoothstep(1.8, 18.0, footprint), smoothstep(1200.0, 9000.0, dist)), 0.0, 1.0);
+  float detail = 1.0 - smoothstep(1.5, 42.0, footprint);
+  // 远海次像素粗糙度：随像素足迹与距离平缓增长，消除中远海之间的生硬分界。
+  float farRough = clamp(max(smoothstep(2.5, 36.0, footprint), smoothstep(1800.0, 14000.0, dist)), 0.0, 1.0);
   vec2 uv = p / u_normalTile;
   // 活谱本身在运动，不再滚动坐标造成双倍速度；降级烘焙图才按秒平移。
   uv += (1.0 - u_fftOn) * t * vec2(0.006, 0.003);
@@ -268,11 +280,14 @@ czm_material czm_getMaterial(czm_materialInput input0) {
   vec2 slopeA = waterSpectrumSlope(spectrum.rgb);
   // 迎风坡短波陡峭、背风谷平缓（对齐 open-water 物理调制）
   float windward = clamp(0.57 + dot(slopeA + wave.yz, vec2(0.9, 1.9)), 0.0, 1.0);
-  float waveScale = clamp(u_waveScale, 0.0, 1.0);
+  // 小浪/常浪保持线性，大浪（> 1.0）温和抬升法线坡度以呈现汹涌浪脊立体感，同时防过曝锯齿。
+  float waveScale = u_waveScale <= 1.0
+    ? max(u_waveScale, 0.0)
+    : 1.0 + clamp(u_waveScale - 1.0, 0.0, 2.0) * 0.55;
 
-  // 精简为单组柔和次级旋转谱（约 65 m 尺度），补足自然不规则涌浪层次，
-  // 去掉过去多层高频叠加造成的杂乱碎纹与噪点感。
-  float bandBMask = (1.0 - smoothstep(0.6, 8.0, footprint)) * (1.0 - smoothstep(160.0, 750.0, dist));
+  // 精简为单组柔和次级旋转谱（约 65 m 尺度），补足中高空自然不规则涌浪细节，
+  // 用像素足迹门控防摩尔纹，同时拉宽距离窗覆盖 100–250 m 航拍俯视中景。
+  float bandBMask = (1.0 - smoothstep(0.6, 12.0, footprint)) * (1.0 - smoothstep(350.0, 2200.0, dist));
   vec2 slopeB = vec2(0.0);
   float foamB = 0.0;
   if (bandBMask > 0.01) {
@@ -282,7 +297,7 @@ czm_material czm_getMaterial(czm_materialInput input0) {
     vec4 specB = texture(u_nm, fract(uvB));
     vec3 fineB = specB.rgb * 2.0 - 1.0;
     vec2 rawB = (-fineB.xy / max(fineB.z, 0.45)) * stretchB;
-    slopeB = (transpose(rotB) * rawB) * (0.65 + 0.35 * windward) * 0.16 * bandBMask;
+    slopeB = (transpose(rotB) * rawB) * (0.65 + 0.35 * windward) * 0.24 * bandBMask;
     foamB = specB.a * bandBMask;
   }
 
@@ -291,12 +306,15 @@ czm_material czm_getMaterial(czm_materialInput input0) {
   float solarLit = smoothstep(-0.02, 0.25, solarAltitude);
 
   vec2 slope = wave.yz + (slopeA * detail * 0.65 + slopeB) * waveScale;
-  // 中远景抗锯齿大尺度涌浪微坡度：避免远海退化为光滑平板，同时随像素足迹淡出防摩尔纹。
-  float farSwellMask = (1.0 - smoothstep(40.0, 180.0, footprint)) * smoothstep(0.0, 0.35, farRough);
+  // 中远景抗锯齿多尺度涌浪微坡度：自然承接近中景波纹直至海平线，避免远海突然变光滑死板。
+  float farSwellMask = (1.0 - smoothstep(60.0, 260.0, footprint)) * smoothstep(0.0, 0.35, farRough);
   if (farSwellMask > 0.005) {
-    float nFar = seaNoise(p * 0.0042 + vec2(0.06, -0.04) * t);
-    float nFar2 = seaNoise(p * 0.0115 + vec2(-0.09, 0.07) * t);
-    slope += vec2(nFar - 0.5, nFar2 - 0.5) * 0.044 * waveScale * farSwellMask;
+    float nFar1 = seaNoise(p * 0.0065 + vec2(0.07, -0.05) * t);
+    float nFar2 = seaNoise(p * 0.0170 + vec2(-0.11, 0.08) * t);
+    float nFar3 = seaNoise(p * 0.0032 + vec2(0.03, 0.04) * t);
+    vec2 farGrad = vec2((nFar1 - 0.5) * 0.60 + (nFar2 - 0.5) * 0.40,
+                        (nFar2 - 0.5) * 0.55 + (nFar3 - 0.5) * 0.45);
+    slope += farGrad * 0.068 * waveScale * farSwellMask;
   }
   vec3 nW = normalize(up - east * slope.x - north * slope.y);
   vec3 nEC = normalize((czm_view * vec4(nW, 0.0)).xyz);
@@ -347,21 +365,26 @@ czm_material czm_getMaterial(czm_materialInput input0) {
   float ndl = max(dot(nEC, light), 0.0);
   float ndh = max(dot(facetNormal, halfVector), 0.0);
   float facetView = max(dot(facetNormal, eye), 0.0);
-  // 克制自然的波峰透射：只给最高薄浪尖一点微弱碧青透光，彻底去掉大面积荧光青条带。
+  // 物理次表面散射：仅在低掠射角逆光穿透陡峭薄浪尖时泛出微弱碧青透光，
+  // 杜绝高空俯视宽涌浪出现大块毛糊青蓝亮斑。
   vec3 viewWC = normalize(-eyeToFragWC);
   vec3 viewHoriz = normalize(viewWC - up * dot(viewWC, up) + vec3(1e-5));
   vec3 sunHoriz = normalize(czm_sunDirectionWC - up * dot(czm_sunDirectionWC, up) + vec3(1e-5));
   float backlight = pow(clamp(-dot(viewHoriz, sunHoriz), 0.0, 1.0), 4.0);
-  float crest = smoothstep(0.28, 0.88, surfH + spectrum.a * 0.25);
-  vec3 sss = (body * 1.15 + vec3(0.005, 0.075, 0.085)) * (0.12 + 0.24 * backlight) * crest * solarLit;
-  vec3 scatter = body * (0.76 + 0.30 * ndl + 0.10 * crest) * (1.0 - hullAo * 0.22) + sss;
+  float steep = smoothstep(0.08, 0.34, length(slope));
+  float grazingSss = pow(1.0 - ndv, 2.4);
+  float crest = smoothstep(0.32, 1.05, surfH + spectrum.a * 0.25) * steep;
+  // 次表层散射跟随实际水体色：泥沙黄蓝水域在浪尖泛出暖黄绿散射，天蓝清澈水域泛出碧蓝透光。
+  vec3 sssTint = mix(body * 1.15 + vec3(0.015, 0.042, 0.045), body * 1.35 + vec3(0.04, 0.045, 0.015), smoothstep(0.08, 0.22, body.r));
+  vec3 sss = sssTint * (0.04 + 0.22 * backlight) * crest * grazingSss * solarLit;
+  vec3 scatter = body * (0.78 + 0.28 * ndl) * (1.0 - hullAo * 0.22) + sss;
   vec3 bounced = scatter * 0.92 + body * 0.22 * (0.5 + 0.5 * solarLit);
   vec3 skyReflect = mix(bounced, environment, 0.78 + 0.22 * skyMask);
   // 浮体波浪倒影叠在最终水面反射层上，确保平视掠射角下仍能看清吃水线下方摇曳碎影
   skyReflect = mix(skyReflect, hullRefl.rgb, hullRefl.a);
-  // 掠射角远海温和收束有效反射上限，保留深蓝层次而不把云块整片贴到海面。
-  float farGrazing = farRough * (1.0 - smoothstep(0.02, 0.22, ndv));
-  float reflMix = clamp(fresnel * u_fresCap * mix(1.0, 0.72, farGrazing), 0.0, 0.86);
+  // 遵循物理菲涅尔：掠射角逼近地平线时平滑抬升天光反射上限，让远海自然提亮衔接海天而非压出暗灰带。
+  float farGrazing = farRough * (1.0 - smoothstep(0.01, 0.16, ndv));
+  float reflMix = clamp(fresnel * mix(u_fresCap, 0.88, farGrazing), 0.0, 0.88);
   vec3 col = mix(scatter, skyReflect, reflMix);
   // 晴日波光（2026-12-05 明媚轮；2026-12-13 压成砂粒）：太阳镜射区内阈值化
   // 世界锚定 0.25m 平滑值噪声场，切出稀疏圆砂粒。旧版 0.8m 直角闪烁格整格点亮，
@@ -392,8 +415,9 @@ czm_material czm_getMaterial(czm_materialInput input0) {
   // 子像素亮点无法独立显示时平滑压缩峰值，避免展宽后在显示端形成更大的白平台。
   solarLobe /= 1.0 + 2.4 * smoothstep(0.12, 0.70, footprint) * solarLobe;
   float sunAccess = u_sunMapReady > 0.5 ? texture(u_environment, waterSkyUV(czm_sunDirectionWC)).a : 1.0;
+  vec3 sunTint = mix(vec3(1.0, 0.70, 0.39), vec3(1.0, 0.95, 0.84), smoothstep(0.055, 0.40, solarAltitude));
   col += sunAccess * solarLobe * (1.0 - hullAo * 0.65) * smoothstep(0.0, 0.045, solarAltitude)
-       * mix(vec3(1.0, 0.70, 0.39), vec3(1.0, 0.95, 0.84), smoothstep(0.055, 0.40, solarAltitude));
+       * mix(sunTint, u_sunColor, 0.65);
   // 收窄岸线泡沫窗口（0.6 → 0.35 m）：浅滩上原来一大片云状白斑，掠射时像脏阴影。
   float shore = (1.0 - smoothstep(0.05, 0.35, depth)) * smoothstep(-0.1, 0.1, depth) * inBed;
   float dikeFoam = (1.0 - smoothstep(0.3, 2.2, dike.y)) * smoothstep(-0.2, 0.0, dike.y);
@@ -412,13 +436,12 @@ czm_material czm_getMaterial(czm_materialInput input0) {
   foam += shoreMask * 0.06 * (1.0 - smoothstep(2000.0, 6000.0, dist));
   vec3 foamColor = mix(vec3(0.84, 0.91, 0.92), vec3(0.95, 0.98, 0.98), clamp(hullFoam + crestFoam, 0.0, 1.0));
   col = mix(col, foamColor, clamp(foam, 0.0, 0.68));
-  // 远景雾：不再对朝下的 -eye 采样环境图（会钳到地平底行形成灰带），
-  // 改为带轻微正仰角的地平天光，并轻柔偏向海天蓝调。
+  // 远景海天交融雾：以真实烘焙天球地平色为主，随距离与掠射角平滑溶入海平线，消除硬切断灰带。
   vec3 horizonDir = normalize((czm_inverseView * vec4(-eye, 0.0)).xyz + u_upWC * 0.06);
-  vec3 hazeSky = mix(seaSkyColor(horizonDir, u_upWC), waterSoftEnvironment(horizonDir, 1.0), 0.30);
-  hazeSky = mix(hazeSky, body * 2.2 + vec3(0.08, 0.16, 0.24), 0.25);
-  float fog = 1.0 - exp(-max(dist - 4000.0, 0.0) / 85000.0);
-  col = mix(col, hazeSky, fog * 0.38);
+  vec3 hazeSky = mix(waterSoftEnvironment(horizonDir, 1.0), seaSkyColor(horizonDir, u_upWC), 0.15);
+  float distFog = 1.0 - exp(-max(dist - 3500.0, 0.0) / 36000.0);
+  float horizonSoft = smoothstep(7000.0, 26000.0, dist) * (1.0 - smoothstep(0.0, 0.10, ndv));
+  col = mix(col, hazeSky, clamp(distFog * 0.55 + horizonSoft * 0.42, 0.0, 0.82));
   float edge = smoothstep(0.0, 0.012, min(min(input0.st.x, input0.st.y), min(1.0-input0.st.x, 1.0-input0.st.y)));
   m.diffuse = col;
   m.specular = 0.0;

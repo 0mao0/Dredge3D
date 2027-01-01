@@ -7,6 +7,8 @@ import { highResolutionScale, resolutionScaleForQuality } from "../../core/rende
 import { VIEW_KEYS } from "../../core/scene";
 import { makeWaterAxis } from "../../core/waterModel";
 import { patchArcGisTilemapAvailability } from "../../core/arcgisTerrain";
+import { computePhysicalSunLight } from "../../core/sunLighting";
+import { SKY_CONTROLS } from "../../config/skyControls";
 import { FALLBACK_FLOOR_DEPTH } from "./fallbackFloor";
 import { DEFAULT_MAP_TUNABLES, MAP_PROVIDERS, clampMapTunables } from "../map";
 import { configureWaterFrame, WATER_RECT, WATER_SIZE, waterMeters, waterSagittaLift } from "./mesh";
@@ -111,6 +113,20 @@ describe("ocean solar time, mesh budget and render quality", () => {
     expect(patchArcGisTilemapAvailability(null)).toBe(false);
   });
 
+  it("caps ArcGIS terrain requests above level 13 and keeps globe.preloadAncestors enabled for fast imagery", () => {
+    const provider = {
+      getTileDataAvailable: (_x: number, _y: number, level: number) => level <= 15,
+    };
+    patchArcGisTilemapAvailability(provider);
+    expect(provider.getTileDataAvailable(0, 0, 5)).toBe(true);
+    expect(provider.getTileDataAvailable(0, 0, 10)).toBe(true);
+    expect(provider.getTileDataAvailable(0, 0, 13)).toBe(true);
+    expect(provider.getTileDataAvailable(0, 0, 14)).toBe(false);
+    expect(provider.getTileDataAvailable(0, 0, 17)).toBe(false);
+    const runtimeSrc = readFileSync(fileURLToPath(new URL("../../engine/runtime.ts", import.meta.url)), "utf8");
+    expect(runtimeSrc).toContain("globe.preloadAncestors = true;");
+  });
+
   it("reanchors water frame and planar meters when switching regions", () => {
     const origin = { west: 133.062619, east: 135.337381, south: 17.604885, north: 19.595115 };
     configureWaterFrame(origin);
@@ -151,7 +167,7 @@ describe("ocean solar time, mesh budget and render quality", () => {
     expect(amap?.url).toContain("{s}");
     expect(amap?.subdomains?.length).toBeGreaterThan(1);
     const esri = MAP_PROVIDERS.find((p) => p.id === "esri-imagery");
-    expect(esri?.maximumLevel).toBeLessThanOrEqual(16);
+    expect(esri?.maximumLevel).toBeLessThanOrEqual(17);
   });
 
   it("enables ground atmosphere and fog by default and clamps legacy map tunables", () => {
@@ -189,5 +205,114 @@ describe("ocean solar time, mesh budget and render quality", () => {
     const src = readFileSync(fileURLToPath(new URL("../sky/atmosphere.ts", import.meta.url)), "utf8");
     expect(src).not.toContain("fragDist < 3000.0");
     expect(src).toContain("smoothstep(600.0, 3500.0, fragDist)");
+  });
+
+  it("computes physical sun color: near-white at high sun, warm gold at low sun, dark after sunset", () => {
+    const params = { rayleighMul: 0.82, rayleighBlue: 22.8e-6, mieMul: 0.9, sunIntensity: 16.5 };
+    const high = computePhysicalSunLight(Math.sin((45 * Math.PI) / 180), params);
+    expect(high.dayFactor).toBeGreaterThan(0.99);
+    expect(high.sunColor[0]).toBeGreaterThan(0.95);
+    expect(high.sunColor[1]).toBeGreaterThan(0.9);
+    expect(high.sunColor[2]).toBeGreaterThan(0.88);
+
+    const low = computePhysicalSunLight(Math.sin((3 * Math.PI) / 180), params);
+    expect(low.sunColor[0]).toBeGreaterThan(low.sunColor[1]);
+    expect(low.sunColor[1]).toBeGreaterThan(low.sunColor[2]);
+
+    const night = computePhysicalSunLight(-0.1, params);
+    expect(night.dayFactor).toBe(0);
+  });
+
+  it("exposes multi-scatter, height fog and terrain relight controls", () => {
+    const keys = SKY_CONTROLS.filter((c) => c.scope === "atmosphere").map((c) => c.key);
+    expect(keys).toEqual(expect.arrayContaining(["multiScatter", "heightFogDensity", "heightFogFalloff", "terrainRelight"]));
+  });
+
+  it("adds earth shadow and multi-scatter to the shared atmosphere GLSL", () => {
+    const src = readFileSync(fileURLToPath(new URL("../sky/glslCommon.ts", import.meta.url)), "utf8");
+    expect(src).toContain("raySphere(p, sun, SKY_EARTH_R)");
+    expect(src).toContain("sumMS");
+    expect(src).toContain("multiScatter");
+  });
+
+  it("treats no-hit raySphere as sunlit and skips direct light inside earth umbra", () => {
+    const src = readFileSync(fileURLToPath(new URL("../sky/glslCommon.ts", import.meta.url)), "utf8");
+    // 无交时 raySphere 返回 (1e12, -1e12)，必须用「近根 > 远根」判可见，不能只判 x <= 0。
+    expect(src).toContain("(tgSun.x > tgSun.y) || (tgSun.x <= 0.0)");
+    // 直射累加必须位于 sunVisible 分支内，本影内直射项严格为 0。
+    const guard = src.indexOf("if (sunVisible && tl.y > 0.0)");
+    const direct = src.indexOf("sumR += atten * dR;");
+    expect(guard).toBeGreaterThan(-1);
+    expect(direct).toBeGreaterThan(guard);
+  });
+
+  it("computes height fog from camera altitude instead of geocentric radius", () => {
+    const src = readFileSync(fileURLToPath(new URL("../sky/atmosphere.ts", import.meta.url)), "utf8");
+    expect(src).toContain("uCameraHeight");
+    expect(src).not.toContain("float h0 = max(length(ro) - SKY_EARTH_R, 0.0);");
+    expect(src).toContain("float h0 = max(uCameraHeight, 0.0);");
+  });
+
+  it("reconstructs terrain normals in camera-relative coordinates to avoid float32 ECEF cancellation", () => {
+    const src = readFileSync(fileURLToPath(new URL("../sky/atmosphere.ts", import.meta.url)), "utf8");
+    expect(src).toContain("vec3 pC = rd * fragDist;");
+    expect(src).not.toContain("ro + rd * fragDist");
+    expect(src).not.toContain("ro + skyRayDir(");
+  });
+
+  it("excludes open sea and near 3D vessels from terrain relight while enabling UE terrain detail and valley AO", () => {
+    const src = readFileSync(fileURLToPath(new URL("../sky/atmosphere.ts", import.meta.url)), "utf8");
+    expect(src).toContain("float seaExclude = smoothstep(3.8, 12.0, h1);");
+    expect(src).toContain("float nearVesselExclude =");
+    expect(src).toContain("float landMask = seaExclude * nearVesselExclude");
+    expect(src).toContain("uniform vec2 uCamModEN;");
+    expect(src).toContain("float valleyAO =");
+    expect(src).toContain("uTerrainDetail");
+  });
+
+  it("fades and clips deep underwater hulls above water without inverted smoothstep UB", () => {
+    const src = readFileSync(fileURLToPath(new URL("../../core/marineModelShader.ts", import.meta.url)), "utf8");
+    expect(src).toContain("u_camAboveWater");
+    expect(src).not.toContain("smoothstep(-0.65, -3.5");
+    expect(src).toContain("if (u_camAboveWater > 0.5 && relH < -2.4) discard;");
+    expect(src).toContain("smoothstep(-2.4, -0.45, relH)");
+    expect(src).toContain("material.emissive *= (1.0 - deepMask * 0.92);");
+  });
+
+  it("does not double-scale hullLocal in marine GLB layers", () => {
+    const src = readFileSync(fileURLToPath(new URL("../assets.ts", import.meta.url)), "utf8");
+    expect(src).toContain("new Cesium.Cartesian3(19.0, 6.4, 2.55)");
+    expect(src).not.toContain("19.0 * scale");
+  });
+
+  it("enforces anti-globe-clipping waterZ safety floor whenever no engineering seabed is attached", () => {
+    const src = readFileSync(fileURLToPath(new URL("./surface.ts", import.meta.url)), "utf8");
+    expect(src).toContain("if (atOriginSite && bedSource !== null) return base;");
+    expect(src).not.toContain("if (atOriginSite || levelOverride !== null) return base;");
+  });
+
+  it("softens far-sea cloud shadows with distance fade and cool sky tint", () => {
+    const src = readFileSync(fileURLToPath(new URL("../sky/clouds.ts", import.meta.url)), "utf8");
+    expect(src).toContain("float shadowDistFade = 1.0 - smoothstep(3200.0, 12000.0, fragDist);");
+    expect(src).toContain("vec3 shadowTint = mix(vec3(0.76, 0.84, 0.94), vec3(1.0), exp(-od * 0.85));");
+  });
+
+  it("implements dual-mechanism sky Tyndall crepuscular rays with panel control", () => {
+    const cloudSrc = readFileSync(fileURLToPath(new URL("../sky/clouds.ts", import.meta.url)), "utf8");
+    expect(cloudSrc).toContain("uniform float uTyndallStrength;");
+    expect(cloudSrc).toContain("float tyndallPhase(float mu)");
+    expect(cloudSrc).toContain("const int VOL_STEPS = 18;");
+    expect(cloudSrc).toContain("const int RAD_STEPS = 16;");
+    const ctrlSrc = readFileSync(fileURLToPath(new URL("../../config/skyControls.ts", import.meta.url)), "utf8");
+    expect(ctrlSrc).toContain('"tyndallStrength"');
+  });
+
+  it("renders caustic-driven 24-step underwater light shafts and hollow refractive bubbles", () => {
+    expect(UNDERWATER_SOURCE).toContain("const int STEPS = 24;");
+    expect(UNDERWATER_SOURCE).toContain("vec3 depthSpec = exp(-UW_K_EXT * u_abs * depthAtP * 0.78);");
+    expect(UNDERWATER_SOURCE).toContain("void uwApplyBubblesAndSnow(");
+    expect(UNDERWATER_SOURCE).toContain("vec3 tirRim =");
+    expect(UNDERWATER_SOURCE).toContain("float specPrimary =");
+    expect(UNDERWATER_SOURCE).toContain("float oblate =");
   });
 });

@@ -588,112 +588,227 @@ vec2 uwFieldSampleFast(vec3 p) {
   return vec2(n0 * 0.64 + n1 * 0.36, n0);
 }
 
-// 体积阳光光柱（God Rays）：12 步蓝噪抖动积分 + 轻量 2 阶云幕/光柱源，
-// 云影空隙直接早退跳过高频柱采样，在保持柔和丁达尔光束观感下将水下帧率从 ~15 FPS 拉回流畅 60 FPS 档。
+// 体积阳光光柱（God Rays）：20 步 IGN 蓝噪近密远疏步进 + 实时光子焦散光帘驱动 + 水深光谱衰减，
+// 仰视斯涅尔窗时呈现倾泻光幕，平视海底时斜射光柱与海底焦散网格上下贯通，同时保留船体 3D 体积暗影隧道。
 vec3 uwLightShafts(vec3 roENU, vec3 rdENU, vec3 sunENU, float maxDist, float t) {
   if (u_shafts <= 0.001 || sunENU.z <= 0.0) return vec3(0.0);
-  float gate = mix(0.25, 1.0, smoothstep(-0.72, 0.25, rdENU.z));
-  float d = min(24.0, maxDist);
-  if (d <= 0.3) return vec3(0.0);
+  float gate = mix(0.45, 1.0, smoothstep(-0.78, 0.22, rdENU.z));
+  float d = min(30.0, maxDist);
+  if (d <= 0.35) return vec3(0.0);
 
   // 平均浪面上的空气到水折射，保持太阳方位；投影、散射与船影共用同一方向。
   vec2 horizontal = sunENU.xy / 1.333;
   vec3 light = vec3(horizontal, sqrt(max(0.0, 1.0 - dot(horizontal, horizontal))));
-  gate *= smoothstep(0.0, 0.06, sunENU.z);
+  gate *= smoothstep(0.0, 0.08, sunENU.z);
   float mu = clamp(dot(light, rdENU), 0.0, 1.0);
-  float phase = 0.0041 + 0.057 * mu * mu * mu;
-  float stepSize = d / 12.0;
+  // 双瓣水下 Mie 相位：迎光仰视爆发圣殿光扇，平视/微俯海底依然能看清斜射光帘。
+  float phase = 0.014 + 0.068 * (mu * mu) + 0.16 * pow(mu, 8.0);
+
   mat3 enuToShadow = u_worldToShadow * mat3(u_eastWC, u_northWC, u_upWC);
   vec3 shadowEye = u_shadowEye;
   vec3 shadowRay = enuToShadow * rdENU;
   vec3 shadowLight = normalize(enuToShadow * light);
-  float jitter = uwIgn(gl_FragCoord.xy);
-  float sum = 0.0;
+  float jitter = uwIgn(gl_FragCoord.xy + fract(t * 0.37) * 19.0);
+  vec3 sum = vec3(0.0);
+  float prevH = 0.30;
+  const int STEPS = 24;
 
-  for (int i = 0; i < 12; i++) {
-    float h = (float(i) + jitter) * stepSize;
+  for (int i = 0; i < STEPS; i++) {
+    float u0 = (float(i) + jitter) / float(STEPS);
+    // 近密远疏指数分布：24 步精细解析 17m 焦散细丝，彻底消除斜向步进网纹。
+    float h = mix(0.35, d, u0 * (0.42 + 0.58 * u0));
+    float stepSize = max(h - prevH, 0.05);
+    prevH = h;
+
     vec3 pENU = roENU + rdENU * h;
     float pAbove = rdENU.z * h - u_depth;
-    vec2 st = pENU.xy - light.xy * pAbove / light.z;
-    vec2 shade = uwFieldSampleFast(vec3(st * 0.042, 0.491 + t * 0.009));
-    float cloud = smoothstep(0.49, 0.76, shade.x * 0.62 + 0.38 * shade.y);
-    vec2 column = uwFieldSampleFast(vec3(st * 0.158, 0.351 + t * 0.013));
-    float rays = smoothstep(0.46, 0.77, 0.62 * column.y + 0.38 * column.x);
-    float beam = (0.44 + 1.05 * rays) * cloud + 0.19 * rays;
-    beam = max(0.0, (beam - 0.09) * 1.65);
+    if (pAbove > 0.15) continue;
+    float depthAtP = max(-pAbove, 0.0);
+    // 沿折射太阳方向投回海面，确保体积光帘与海底焦散和浪底波峰严格同源。
+    vec2 st = pENU.xy - light.xy * (pAbove / max(light.z, 0.18));
+    vec2 shade = uwFieldSampleFast(vec3(st * 0.038, 0.491 + t * 0.008));
+    float cloudBand = smoothstep(0.36, 0.78, shade.x * 0.62 + 0.38 * shade.y);
+    vec2 column = uwFieldSampleFast(vec3(st * 0.185, 0.351 + t * 0.015));
+    float rays = smoothstep(0.42, 0.80, 0.64 * column.y + 0.36 * column.x);
+    float beam = (0.35 + 1.25 * rays) * cloudBand + 0.28 * rays;
+    beam = max(0.0, (beam - 0.10) * 1.55);
     if (beam <= 0.002) continue;
-    float lens = 0.0;
+
+    // 2-tap 柔和滤波实时光子焦散：保留丝绸般跃动光帘对比度，彻底消除蓝噪抖动颗粒感。
+    float flux = 0.65;
     if (u_causticsOn > 0.5) {
-      lens = textureLod(u_caustics, (st + 0.31 * shade) / 17.0, 0.0).x;
+      vec2 cUV = (st + 0.28 * shade) / 17.0;
+      float lens = 0.5 * (
+        textureLod(u_caustics, cUV, 0.0).x +
+        textureLod(u_caustics, cUV + vec2(0.014, -0.010), 0.0).x
+      );
+      flux = 0.12 + 0.88 * pow(clamp(lens, 0.0, 2.5), 1.38);
     }
-    float attenuation = exp(-0.105 * h + 0.083 * min(pAbove, 0.0));
-    float flux = 0.54 + 0.46 * min(2.84, lens);
+
+    // 沿深度与视线距离的双重 Beer-Lambert 光谱衰减：浅顶呈暖青白日光，深尾过渡电光碧青→蔚蓝。
+    vec3 depthSpec = exp(-UW_K_EXT * u_abs * depthAtP * 0.78);
+    float viewAtten = exp(-0.085 * h);
     float access = u_shadowActive > 0.5 ? uwSunAccess(shadowEye + shadowRay * h, shadowLight) : 1.0;
-    sum += access * beam * flux * attenuation;
+    sum += depthSpec * (access * beam * flux * viewAtten * stepSize);
   }
-  vec3 lightColor = mix(vec3(0.32, 0.829, 1.0), vec3(0.716, 0.966, 1.0), mu * mu);
-  return lightColor * sum * stepSize * phase * gate * u_shafts;
+
+  vec3 sunTint = mix(vec3(0.42, 0.88, 1.0), vec3(0.86, 0.99, 0.96), mu * mu);
+  return sunTint * sum * phase * gate * u_shafts * 0.42;
 }
 
-// 3D 视差悬浮微粒（Marine Snow）：按 5 层 3D 体素精确求视线到微粒中心的垂直距离，
-// 具备真实 3D 视差、几何与水面深度遮挡、以及全分辨率下精致锐利的小光点形态。
-vec3 uwParticles3D(vec3 roENU, vec3 rdENU, float maxDist, float t) {
-  if (u_snow <= 0.001) return vec3(0.0);
-  vec3 sum = vec3(0.0);
+// 真实物理水下上升气泡（空心扁球体 + 全内反射银青玻璃环 + 太阳镜面高光 + 螺旋上浮）与柔和悬浮微尘。
+// 取代旧版平坦实心白圆点：直接在 body 上同时施加气泡中心暗折射压暗与玻璃边缘高光。
+void uwApplyBubblesAndSnow(inout vec3 body, vec3 roENU, vec3 rdENU, vec3 sunENU, float maxDist, float t) {
+  if (u_snow <= 0.001) return;
   vec3 kExt = UW_K_EXT * u_abs;
+  float sunDay = smoothstep(-0.02, 0.22, sunENU.z);
+  vec2 horizSun = sunENU.xy / 1.333;
+  vec3 lightDir = normalize(vec3(horizSun, sqrt(max(0.0, 1.0 - dot(horizSun, horizSun)))));
+  vec3 halfVec = normalize(lightDir - rdENU);
 
-  const float SHELLS[5] = float[5](2.1, 3.8, 6.2, 9.6, 14.5);
-  const float CELLS[5] = float[5](0.72, 1.05, 1.45, 2.05, 2.85);
+  // 构建与视线正交的水平右/上基向量，用于计算扁球气泡屏幕投影与真实 3D 球面法线。
+  vec3 refUp = abs(rdENU.z) > 0.96 ? vec3(0.0, 1.0, 0.0) : vec3(0.0, 0.0, 1.0);
+  vec3 camRight = normalize(cross(rdENU, refUp));
+  vec3 camUp = cross(camRight, rdENU);
+  float vpH = max(czm_viewport.w, 600.0);
 
-  for (int i = 0; i < 5; i++) {
+  // ---- 第 1 层：物理折射上升气泡（3 个近中景壳层，自然成串且尺寸各异）----
+  const float B_SHELLS[3] = float[3](2.2, 4.4, 7.6);
+  const float B_CELLS[3]  = float[3](0.92, 1.45, 2.25);
+
+  for (int i = 0; i < 3; i++) {
     float fi = float(i);
-    float shellD = SHELLS[i];
+    float shellD = B_SHELLS[i];
     if (shellD >= maxDist) continue;
-    float cell = CELLS[i];
+    float cell = B_CELLS[i];
 
-    // 轻微缓慢上浮与海流侧漂
-    vec3 drift = vec3(
-      t * (0.035 + 0.01 * fi),
-      -t * (0.022 + 0.008 * fi),
-      t * (0.055 + 0.015 * fi)
+    // 气泡持续匀速上浮（略受洋流侧漂）；体素内部再叠独立螺旋摆动。
+    vec3 riseDrift = vec3(t * 0.03, -t * 0.02, t * (0.26 - 0.03 * fi));
+    vec3 pWorld = roENU + rdENU * shellD;
+    vec3 q = (pWorld - riseDrift) / cell;
+    vec3 id = floor(q);
+
+    float h = uwHash3(id + vec3(fi * 31.7, fi * 13.1, fi * 47.3));
+    // 约 26% 体素生成自然上升气泡，稀疏通透又有灵动生机。
+    if (h > 0.26) continue;
+
+    vec3 j = vec3(
+      uwHash3(id + vec3(2.3, 5.7, 1.9)),
+      uwHash3(id + vec3(8.1, 3.4, 6.2)),
+      uwHash3(id + vec3(4.9, 9.3, 2.7))
     );
+    float sizeRand = fract(h * 53.7);
+    // 流体力学螺旋摆动：气泡上升时沿水平面微幅左右摇摆。
+    float wobPhase = h * 62.83 + t * (2.2 + 1.4 * sizeRand);
+    vec3 wobble = vec3(sin(wobPhase), cos(wobPhase * 0.87), 0.0) * (0.035 * cell);
+    vec3 center = (id + 0.22 + 0.56 * j) * cell + riseDrift + wobble;
+
+    // 同一气柱可附带 1 颗尾随微气泡（仅 45% 概率），打破均匀点阵感。
+    for (int sub = 0; sub < 2; sub++) {
+      if (sub == 1 && fract(h * 19.3) > 0.45) break;
+      vec3 cPos = sub == 0 ? center : (center + vec3(sin(wobPhase + 1.6) * 0.055, cos(wobPhase) * 0.055, -0.095 - 0.06 * sizeRand));
+      vec3 toB = cPos - roENU;
+      float proj = dot(toB, rdENU);
+      if (proj <= 0.55 || proj >= maxDist) continue;
+      if (abs(proj - shellD) > cell * 0.78) continue;
+
+      // 真实气泡半径（毫米~厘米级）：近处可见精致玻璃空心球（3.5~9.5 px），远景自然缩小成微珠。
+      float worldPerPx = proj * 2.0 / vpH;
+      float basePx = sub == 0 ? mix(3.2, 8.8, pow(sizeRand, 1.8)) : mix(1.8, 3.8, sizeRand);
+      float rad = basePx * worldPerPx * mix(1.0, 0.58, fi / 2.0);
+      // 较大气泡受浮力压扁成自然扁椭球（纵横比 0.80~0.94）。
+      float oblate = mix(0.95, 0.79, sizeRand * (sub == 0 ? 1.0 : 0.4));
+
+      vec3 perpVec = toB - rdENU * proj;
+      float dx = dot(perpVec, camRight) / max(rad, 1e-5);
+      float dy = dot(perpVec, camUp) / max(rad * oblate, 1e-5);
+      float r2 = dx * dx + dy * dy;
+      if (r2 >= 1.15) continue;
+
+      // 边缘柔和抗锯齿 + 极近焦微景深柔焦（< 1.8m）。
+      float aa = clamp(1.3 / max(basePx, 1.5), 0.10, 0.36);
+      float sphereAlpha = 1.0 - smoothstep(1.0 - aa, 1.0 + aa * 0.5, sqrt(r2));
+      if (sphereAlpha <= 0.002) continue;
+
+      float nz = sqrt(max(1.0 - min(r2, 1.0), 0.0));
+      vec3 nB = normalize(camRight * dx + camUp * dy - rdENU * nz);
+
+      // 1) 空心玻璃内芯：水→气全内反射把深海暗色调折射进气泡中央，绝不是不透明死白圆点。
+      float hollow = smoothstep(0.18, 0.86, nz);
+      vec3 waterAtten = exp(-kExt * proj * 0.70);
+      float depthAtB = max(u_depth - rdENU.z * proj, 0.0);
+      float depthFade = exp(-depthAtB * 0.065);
+      float vis = sphereAlpha * mix(0.92, 0.48, fi / 2.0) * clamp(u_snow, 0.0, 1.4);
+
+      body *= mix(1.0, 0.58 + 0.22 * (1.0 - sunDay), hollow * vis * 0.65);
+
+      // 2) 全内反射银青玻璃轮廓环（迎光顶缘亮、背光底缘呈柔和碧青折射反光）。
+      float fres = pow(1.0 - nz, 2.35);
+      float topLit = 0.38 + 0.62 * clamp(dot(nB, lightDir) * 0.5 + 0.5, 0.0, 1.0);
+      vec3 tirRim = vec3(0.56, 0.90, 0.98) * fres * topLit * (0.42 + 0.58 * sunDay);
+      // 气泡下缘微弱海底/水体二次内反射碧青月牙。
+      float bottomCrescent = smoothstep(-0.05, -0.78, dy) * smoothstep(0.15, 0.85, 1.0 - nz) * 0.28;
+      vec3 crescentCol = vec3(0.20, 0.68, 0.80) * bottomCrescent;
+
+      // 3) 气泡上半球锐利太阳镜面高光点 + 对侧微小次级内反射点（真实玻璃水泡的核心观感标志）。
+      float specPrimary = pow(max(dot(nB, halfVec), 0.0), 42.0) * (1.15 * sunDay);
+      float specSecondary = pow(max(dot(-nB, halfVec), 0.0), 18.0) * fres * 0.32 * sunDay;
+      vec3 glint = vec3(0.96, 1.0, 1.0) * (specPrimary + specSecondary);
+
+      body += waterAtten * (tirRim + crescentCol + glint) * (0.55 + 0.45 * depthFade) * vis;
+    }
+  }
+
+  // ---- 第 2 层：极微细半透明海洋悬浮微尘（Marine Snow，柔和絮状、低透明度，绝非死白点）----
+  const float S_SHELLS[3] = float[3](2.8, 5.8, 10.5);
+  const float S_CELLS[3]  = float[3](0.68, 1.15, 1.90);
+
+  for (int i = 0; i < 3; i++) {
+    float fi = float(i);
+    float shellD = S_SHELLS[i];
+    if (shellD >= maxDist) continue;
+    float cell = S_CELLS[i];
+
+    vec3 drift = vec3(t * (0.018 + 0.006 * fi), -t * 0.014, -t * 0.012);
     vec3 pWorld = roENU + rdENU * shellD;
     vec3 q = (pWorld - drift) / cell;
     vec3 id = floor(q);
 
-    float h = uwHash3(id + vec3(fi * 17.3, fi * 9.1, fi * 23.7));
-    // 稀疏分布（约 25% 体素含微粒），保持画面通透不杂乱且在近远景均可见精致星点
-    if (h > 0.25) continue;
+    float h = uwHash3(id + vec3(fi * 17.3 + 5.1, fi * 9.1 + 3.7, fi * 23.7));
+    if (h > 0.22) continue;
 
     vec3 j = vec3(
       uwHash3(id + vec3(1.7, 3.1, 5.9)),
       uwHash3(id + vec3(7.3, 2.3, 4.1)),
       uwHash3(id + vec3(9.7, 6.1, 1.3))
     );
-    // 微粒限定在体素内部 [0.18, 0.82]，永不跨越体素边界截断
     vec3 center = (id + 0.18 + 0.64 * j) * cell + drift;
-    vec3 toPart = center - roENU;
-    float proj = dot(toPart, rdENU);
-    if (proj <= 0.5 || proj >= maxDist) continue;
-
-    // 限制微粒处于当前壳层有效厚度内
+    vec3 toP = center - roENU;
+    float proj = dot(toP, rdENU);
+    if (proj <= 0.6 || proj >= maxDist) continue;
     if (abs(proj - shellD) > cell * 0.72) continue;
 
-    float perpDist = length(toPart - rdENU * proj);
-    // 按距相机距离换算像素级精致半径（约 1.1~2.3px 锐利光点，近处偶有微小柔焦亮泡）
-    float sizeRand = fract(h * 41.7);
-    float pxRadius = mix(1.05, 2.20, sizeRand) + step(0.86, sizeRand) * (1.35 - 0.22 * fi);
-    float worldPerPx = proj * 2.0 / max(czm_viewport.w, 600.0);
-    float rad = pxRadius * worldPerPx;
+    // 微尘略带随机倾角的细长软絮，半径仅 0.8~1.7 px，柔光半透明不抢戏。
+    float ang = h * 6.28318;
+    float ca = cos(ang), sa = sin(ang);
+    vec3 perp = toP - rdENU * proj;
+    float u = dot(perp, camRight);
+    float v = dot(perp, camUp);
+    vec2 rotP = vec2(ca * u - sa * v, sa * u + ca * v);
+    float worldPerPx = proj * 2.0 / vpH;
+    float rad = mix(0.85, 1.65, fract(h * 37.1)) * worldPerPx;
+    float elong = mix(1.0, 1.65, fract(h * 71.3));
+    float dNorm = length(vec2(rotP.x / max(rad * elong, 1e-5), rotP.y / max(rad, 1e-5)));
+    if (dNorm >= 1.0) continue;
 
-    float disc = smoothstep(rad, rad * 0.28, perpDist);
-    float twinkle = 0.72 + 0.28 * sin(t * (1.3 + 2.4 * sizeRand) + h * 97.0);
-    vec3 trans = exp(-kExt * proj * 0.65);
-    float nearBoost = mix(1.12, 0.52, fi / 4.0);
-    sum += trans * vec3(0.88, 0.98, 1.0) * disc * twinkle * nearBoost;
+    float softFleck = pow(1.0 - dNorm, 1.8);
+    float twinkle = 0.65 + 0.35 * sin(t * (0.9 + 1.5 * fract(h * 29.0)) + h * 83.0);
+    // 微尘随迎光与深度柔和闪光，在暗水里保持低对比幽蓝青灰而非死白。
+    float forwardLit = 0.32 + 0.68 * pow(max(dot(rdENU, lightDir), 0.0), 2.5);
+    vec3 trans = exp(-kExt * proj * 0.80);
+    vec3 moteCol = mix(vec3(0.32, 0.62, 0.74), vec3(0.76, 0.94, 0.98), forwardLit * sunDay);
+    body += trans * moteCol * softFleck * twinkle * (0.20 * u_snow * mix(1.0, 0.55, fi / 2.0));
   }
-
-  return sum * u_snow * 1.05;
 }
 
 // —— 破水瞬间镜头水膜 ——
@@ -974,8 +1089,8 @@ void main() {
   // 体积阳光光柱（仰视斯涅尔窗与平视海底均可见）
   body += uwLightShafts(roENU, rdENU, sunENU, rayLen, u_time);
 
-  // 3D 视差悬浮微粒（深度遮挡由 rayLen 控制）
-  body += uwParticles3D(roENU, rdENU, rayLen, u_time);
+  // 真实物理折射上升气泡（空心玻璃环 + 太阳镜面高光）与半透明悬浮微尘
+  uwApplyBubblesAndSnow(body, roENU, rdENU, sunENU, rayLen, u_time);
 
   // 极浅水下轻微折射波动（< 12m）
   float shallow = 1.0 - smoothstep(1.0, 14.0, effDepth);
