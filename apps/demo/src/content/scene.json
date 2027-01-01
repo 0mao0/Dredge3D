@@ -1,13 +1,13 @@
 {
   "projectId": "dredge3d-demo",
-  "assetBase": "/",
+  "assetBase": "/assets/",
   "brand": {
     "top": "DREDGE3D",
-    "navActive": "",
-    "font": ""
+    "navActive": "present/nav-active.png",
+    "font": "present/fonts/title-subset.woff2"
   },
   "site": {
-    "name": "Dredge3D 示例海域",
+    "name": "碧澜湾 · 吹填示范海域",
     "center": {
       "lon": 134.2,
       "lat": 18.6
@@ -26,7 +26,7 @@
   },
   "demo": {
     "date": "2026-04-20",
-    "hourLocal": 8.8
+    "hourLocal": 12
   },
   "defaultView": "sea",
   "cameras": {
@@ -132,12 +132,12 @@
     },
     "ship": {
       "destination": [
-        134.200815,
-        18.516103,
-        70
+        134.201043,
+        18.51632,
+        26
       ],
       "heading": 6,
-      "pitch": -12.6,
+      "pitch": -10.5,
       "roll": 0
     },
     "t1": {
@@ -338,7 +338,7 @@
       "south": 18.337651,
       "north": 18.862348
     },
-    "localTilesBase": "",
+    "localTilesBase": "/tiles/",
     "localTilesBounds": {
       "west": 133.915655,
       "east": 134.484345,
@@ -346,10 +346,10 @@
       "north": 18.835209
     }
   },
-  "terrainJson": "",
+  "terrainJson": "/data/terrain/sample-bathy.json",
   "tour": [
     {
-      "title": "示例海域总览",
+      "title": "碧澜湾总览",
       "note": "合成示例场景：围区、分区与吹填范围",
       "destination": [
         133.882671,
