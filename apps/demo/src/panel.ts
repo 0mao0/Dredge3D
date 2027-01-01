@@ -2,6 +2,7 @@ import * as Cesium from "cesium";
 import {
   MAP_PROVIDERS,
   assetLayerRuntimeId,
+  coastalScenePreset,
   SKY_CONTROLS, SKY_GROUPS, UNDERWATER_CONTROLS, WATER_CONTROLS,
   writeUnderwaterDefaults, writeWaterDefaults,
   type AtmosphereLayer, type EngineHandle, type MapLayer, type MapProviderId, type SkyControl, type WaterControl,
@@ -445,11 +446,17 @@ export function renderPanel(handle: EngineHandle): void {
   const diveBtn = document.createElement("button");
   diveBtn.type = "button";
   diveBtn.textContent = "潜到水下";
-  diveBtn.addEventListener("click", () => flyToCamera(sceneContent.cameras.sub, { map: false }));
+  diveBtn.addEventListener("click", () => {
+    applyCoastalPreset("sub");
+    flyToCamera(sceneContent.cameras.sub, { map: false });
+  });
   const backBtn = document.createElement("button");
   backBtn.type = "button";
   backBtn.textContent = "回到海面";
-  backBtn.addEventListener("click", () => flyToCamera(sceneContent.cameras.sea, { map: false }));
+  backBtn.addEventListener("click", () => {
+    applyCoastalPreset("sea");
+    flyToCamera(sceneContent.cameras.sea, { map: false });
+  });
   diveRow.append(diveBtn, backBtn);
   underwaterBody.append(diveRow);
   for (const control of UNDERWATER_CONTROLS) {
@@ -596,13 +603,46 @@ export function renderPanel(handle: EngineHandle): void {
     const flyBtn = document.createElement("button");
     flyBtn.type = "button";
     flyBtn.textContent = "飞往作业船";
-    flyBtn.addEventListener("click", () => flyToCamera(sceneContent.cameras.ship, { map: false }));
+    flyBtn.addEventListener("click", () => {
+      applyCoastalPreset("ship");
+      flyToCamera(sceneContent.cameras.ship, { map: false });
+    });
     foot.append(flyBtn);
     vesselBody.append(hint, foot);
   }
 
   // ---- 右下关键视角条：点击从当前视角 flyTo 过去 ----
-  const VIEW_ORDER = ["mountain", "beach", "coast", "offshore", "sea", "ship", "waterline", "sub", "uwTerrain"] as const;
+  // 海岸场景预设联动：切入「海边·崇明岛」「海边·海南岛」时自动套用专属水色/浪高/水位与泥沙/海砂底质，
+  // 切回其他常规视角时还原切入前的常规海洋参数（不改写用户本机已保存的默认覆盖档）。
+  let activeCoastalPreset: string | null = null;
+  let baselineWater: WaterTunables | null = null;
+  let baselineUnderwater: UnderwaterColorDefaults | null = null;
+  const applyCoastalPreset = (viewKey: string): void => {
+    const preset = coastalScenePreset(viewKey);
+    if (preset) {
+      if (!activeCoastalPreset) {
+        baselineWater = water.getWaterParams();
+        baselineUnderwater = pickUnderwater(water.getUnderwaterParams());
+      }
+      activeCoastalPreset = preset.id;
+      water.setWaterParams(preset.water);
+      water.setUnderwaterParams(preset.underwater);
+      water.setBedSediment(preset.sediment);
+      refreshAll();
+      return;
+    }
+    if (activeCoastalPreset) {
+      if (baselineWater) water.setWaterParams(baselineWater);
+      if (baselineUnderwater) water.setUnderwaterParams(baselineUnderwater);
+      water.setBedSediment(0.5);
+      activeCoastalPreset = null;
+      baselineWater = null;
+      baselineUnderwater = null;
+      refreshAll();
+    }
+  };
+
+  const VIEW_ORDER = ["mountain", "chongming", "hainan", "offshore", "sea", "ship", "waterline", "sub", "uwTerrain"] as const;
   // 夕阳西下机位＋联动时刻：白天时刻点夕阳只会看到蓝天，故同时把时刻拨到昏前；
   // 切回其他常规白天视角时，若当前停留在夕阳时刻则自动恢复默认正午 12:00。
   const SUNSET_HOUR = 18;
@@ -615,10 +655,13 @@ export function renderPanel(handle: EngineHandle): void {
     const btn = document.createElement("button");
     btn.type = "button";
     btn.textContent = sceneContent.viewNames[key] ?? key;
-    // 山区/沙滩/海边/海上为真实山海区域，需开启卫星底图；示例海域低空视角关闭底图保持海面纯净。
-    const showMap = key === "mountain" || key === "beach" || key === "coast" || key === "offshore";
+    btn.title = sceneContent.viewDescriptions[key] ?? btn.textContent;
+    btn.style.whiteSpace = "nowrap";
+    // 山区/崇明岛/海南岛/海上为真实山海区域，需开启卫星底图；示例海域低空视角关闭底图保持海面纯净。
+    const showMap = key === "mountain" || key === "chongming" || key === "hainan" || key === "offshore";
     btn.addEventListener("click", () => {
       if (Math.abs(Number(hourInput.value) - SUNSET_HOUR) < 0.05) applyHour(DEFAULT_HOUR);
+      applyCoastalPreset(key);
       flyToCamera(cam, { map: showMap, duration: showMap ? 1.4 : 1.2 });
     });
     viewBar.append(btn);
@@ -627,6 +670,7 @@ export function renderPanel(handle: EngineHandle): void {
   sunsetBtn.type = "button";
   sunsetBtn.textContent = "夕阳";
   sunsetBtn.addEventListener("click", () => {
+    applyCoastalPreset("sunset");
     flyToCamera(SUNSET_CAM, { map: false });
     applyHour(SUNSET_HOUR);
   });

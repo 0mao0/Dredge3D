@@ -80,11 +80,29 @@ async function startPreview(port) {
 // ── 黄金机位定义 ────────────────────────────────────────────────────────────
 const GOLDEN_VIEWS = [
   { id: "mountain", label: "山区·闽江长门峡谷（带河流）", cam: "mountain", map: true, provider: "esri-imagery", waitMs: 14000 },
-  { id: "beach", label: "沙滩·青岛金沙滩", cam: "beach", map: true, provider: "esri-imagery", waitMs: 14000 },
-  { id: "coast-default", label: "海边·默认 08:48 / Esri", cam: "coast", map: true, provider: "esri-imagery", waitMs: 14000 },
-  { id: "coast-0700", label: "海边·07:00 / Esri", cam: "coast", map: true, hour: 7, provider: "esri-imagery", waitMs: 9000 },
-  { id: "coast-amap", label: "海边·07:00 / 高德卫星", cam: "coast", map: true, hour: 7, provider: "amap-imagery", waitMs: 9000 },
-  { id: "coast-sunset", label: "海边·17:36 夕阳 / Esri", cam: "coast", map: true, hour: 17.6, provider: "esri-imagery", waitMs: 9000 },
+  {
+    id: "chongming",
+    label: "海边·崇明岛（黄蓝水域·泥沙质·大浪）",
+    cam: "chongming",
+    map: true,
+    provider: "esri-imagery",
+    waterPreset: { level: 1.55, waveScale: 2.15, bodyColor: [0.30, 0.28, 0.17], fresCap: 0.84, alphaFloor: 0.44, foam: 0.15 },
+    sediment: 1.0,
+    waitMs: 14000,
+  },
+  {
+    id: "hainan",
+    label: "海边·海南岛（天蓝水域·海边细砂·小浪）",
+    cam: "hainan",
+    map: true,
+    provider: "esri-imagery",
+    waterPreset: { level: 0.35, waveScale: 0.42, bodyColor: [0.032, 0.42, 0.68], fresCap: 0.66, alphaFloor: 0.38, foam: 0.0 },
+    sediment: 0.0,
+    waitMs: 14000,
+  },
+  { id: "coast-amap", label: "海边·海南岛 / 高德卫星", cam: "hainan", map: true, provider: "amap-imagery",
+    waterPreset: { level: 0.35, waveScale: 0.42, bodyColor: [0.032, 0.42, 0.68], fresCap: 0.66, alphaFloor: 0.38, foam: 0.0 },
+    sediment: 0.0, waitMs: 9000 },
   { id: "offshore", label: "海上·黄海外海", cam: "offshore", map: true, provider: "esri-imagery", waitMs: 10000 },
   { id: "sea", label: "默认站点·示例海域海面", cam: "sea", map: false, waitMs: 5000 },
   { id: "ship", label: "默认站点·外海锚位作业船", cam: "ship", map: false, waitMs: 6000 },
@@ -215,6 +233,16 @@ async function applyView(view) {
     const mapEntry = handle.layers.entry("map");
     if (mapEntry?.layer?.setMapParams) {
       mapEntry.layer.setMapParams({ provider: v.provider ?? "esri-imagery" });
+    }
+    const waterEntry = handle.layers.entry("water");
+    if (waterEntry?.layer) {
+      if (v.waterPreset) {
+        waterEntry.layer.setWaterParams?.(v.waterPreset);
+        if (v.sediment !== undefined) waterEntry.layer.setBedSediment?.(v.sediment);
+      } else {
+        waterEntry.layer.resetWaterParams?.();
+        waterEntry.layer.setBedSediment?.(0.5);
+      }
     }
     handle.layers.broadcastEnvTime(v.hour ?? scene.demo.hourLocal);
     const dest = viewer.scene.globe.ellipsoid.cartographicToCartesian({

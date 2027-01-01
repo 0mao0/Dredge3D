@@ -114,10 +114,10 @@
       "destination": [
         134.116895,
         18.5777,
-        -4
+        -4.4
       ],
-      "heading": 225,
-      "pitch": -16,
+      "heading": 215,
+      "pitch": 4.5,
       "roll": 0
     },
     "waterline": {
@@ -180,6 +180,26 @@
       "pitch": -7.0997,
       "roll": 0.0023
     },
+    "chongming": {
+      "destination": [
+        121.62,
+        31.519,
+        52
+      ],
+      "heading": 88,
+      "pitch": -10.5,
+      "roll": 0
+    },
+    "hainan": {
+      "destination": [
+        109.5245,
+        18.2195,
+        58
+      ],
+      "heading": 312,
+      "pitch": -12,
+      "roll": 0
+    },
     "offshore": {
       "destination": [
         120.82,
@@ -208,6 +228,8 @@
     "mountain": "山区",
     "beach": "沙滩",
     "coast": "海边",
+    "chongming": "崇明海边",
+    "hainan": "海南海边",
     "offshore": "海上"
   },
   "viewDescriptions": {
@@ -226,6 +248,8 @@
     "mountain": "闽江长门峡谷：两岸群山夹江与蜿蜒动态河面",
     "beach": "青岛金沙滩：宽阔弧形金色沙滩、海滨岸线与动态碧海",
     "coast": "太清湾近海低空：动态海浪、蜿蜒海岸线与临海山崖",
+    "chongming": "上海崇明岛长江口：黄蓝色水域、冲积泥沙质岸滩与汹涌大浪",
+    "hainan": "海南三亚海湾：清澈天蓝色水域、洁白细软海边沙滩与轻柔小浪",
     "offshore": "黄海外海低空掠射：开阔动态海面与远水接天"
   },
   "deepChannel": [
