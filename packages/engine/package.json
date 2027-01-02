@@ -1,6 +1,6 @@
 {
   "name": "@dredge3d/engine",
-  "version": "0.1.5",
+  "version": "0.1.4",
   "description": "Dredge3D engine — high-end 3D GIS visualization runtime (Cesium-based) with plugin and offline licensing support",
   "type": "module",
   "license": "MIT",

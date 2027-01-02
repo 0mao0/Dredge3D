@@ -254,14 +254,12 @@ export function createWaterSurface(ctx: LayerContext) {
     const camera = viewer.camera.positionCartographic;
     const camLon = Cesium.Math.toDegrees(camera.longitude);
     const camLat = Cesium.Math.toDegrees(camera.latitude);
-    // 跨区重锚：相机离开当前水面覆盖框（含 15% 内缩边距）且高度 <= 50km 时按所在区域重建水面框；
-    // 飞行高速掠过中途加 450ms 冷却防抖（低空 < 1500m 降落目标区立即放行），避免单次 flyTo 连续同步重建多次网格。
-    const now = performance.now();
+    // 跨区重锚：相机离开当前水面覆盖框（含 15% 内缩边距）且高度 <= 50km 时，按所在区域重建水面框。
     const marginX = (WATER_RECT.east - WATER_RECT.west) * 0.15;
     const marginY = (WATER_RECT.north - WATER_RECT.south) * 0.15;
     const outside = camLon < WATER_RECT.west + marginX || camLon > WATER_RECT.east - marginX
       || camLat < WATER_RECT.south + marginY || camLat > WATER_RECT.north - marginY;
-    if (camera.height <= 50_000 && outside && (camera.height < 1500 || now - lastRecenter > 450)) {
+    if (camera.height <= 50_000 && outside) {
       reanchorWaterTo(camLon, camLat);
       return;
     }
@@ -270,6 +268,7 @@ export function createWaterSurface(ctx: LayerContext) {
     const [x, y] = waterMeters(camLon, camLat);
     const nextX = Cesium.Math.clamp(Math.round(x / 256) * 256, 0, WATER_SIZE.x);
     const nextY = Cesium.Math.clamp(Math.round(y / 256) * 256, 0, WATER_SIZE.y);
+    const now = performance.now();
     if (Math.hypot(focus.x - nextX, focus.y - nextY) > 1024 && now - lastRecenter > 800) {
       focus.x = nextX;
       focus.y = nextY;

@@ -183,11 +183,10 @@ czm_material czm_getMaterial(czm_materialInput input0) {
   float ndl = max(dot(nEC, sunEC), 0.0);
   float backLit = pow(clamp(dot(viewEC, -sunEC), 0.0, 1.0), 2.5) * 0.65 + 0.35 * max(dot(-nEC, sunEC), 0.0);
   vec3 sss = vec3(0.32, 0.58, 0.18) * backLit * (0.35 + 0.65 * h) * (1.0 - 0.35 * u_sediment);
-  vec3 amb = vec3(0.32, 0.48, 0.50) * (0.62 + 0.38 * h);
-  vec3 direct = vec3(0.92, 0.90, 0.76) * ndl * 0.78;
+  vec3 amb = vec3(0.18, 0.34, 0.38) * (0.55 + 0.45 * h);
+  vec3 direct = vec3(1.15, 1.10, 0.92) * ndl * 0.85;
 
-  m.diffuse = vec3(0.0);
-  m.emission = leafCol * (amb + direct) * ao + sss * ao * 0.48;
+  m.diffuse = leafCol * (amb + direct) * ao + sss * ao * 0.42;
   m.specular = 0.0;
   m.alpha = 1.0;
   return m;
@@ -317,10 +316,9 @@ czm_material czm_getMaterial(czm_materialInput input0) {
   vec3 mossCoat = mix(vec3(0.22, 0.36, 0.22), vec3(0.36, 0.33, 0.20), u_sediment);
   vec3 alb = mix(darkCrack, baseRock, smoothstep(0.22, 0.78, grain));
   alb = mix(alb, mossCoat, smoothstep(0.46, 0.86, topMask) * smoothstep(0.32, 0.74, n1));
-  float ao = mix(0.32, 1.0, smoothstep(0.0, 0.52, topMask));
-  vec3 lit = alb * (vec3(0.34, 0.48, 0.54) * 0.72 + vec3(0.95, 0.90, 0.78) * ndl * 0.85) * ao;
-  m.diffuse = vec3(0.0);
-  m.emission = lit;
+  float ao = mix(0.24, 1.0, smoothstep(0.0, 0.52, topMask));
+  vec3 lit = alb * (vec3(0.18, 0.32, 0.42) * 0.62 + vec3(1.25, 1.18, 1.02) * ndl * 1.05) * ao;
+  m.diffuse = lit;
   m.specular = 0.0;
   m.alpha = 1.0;
   return m;
@@ -451,13 +449,12 @@ czm_material czm_getMaterial(czm_materialInput input0) {
   // 真实银鳞闪光：侧腹在迎太阳与微掠射角下泛出耀眼银白反光
   float glint = pow(max(dot(nEC, halfV), 0.0), 26.0) * (1.0 - dorsal * 0.65) * (1.0 - tailMask);
 
-  vec3 amb = vec3(0.32, 0.48, 0.58) * (0.68 + 0.32 * dorsal);
-  vec3 direct = vec3(0.92, 0.90, 0.84) * ndl * 0.85;
+  vec3 amb = vec3(0.24, 0.42, 0.54) * (0.65 + 0.35 * dorsal);
+  vec3 direct = vec3(1.18, 1.14, 1.04) * ndl * 0.95;
   vec3 col = fishCol * (amb + direct)
-           + vec3(0.94, 0.99, 1.0) * glint * 1.05
-           + vec3(0.30, 0.62, 0.76) * rim * 0.30;
-  m.diffuse = vec3(0.0);
-  m.emission = col;
+           + vec3(0.92, 0.98, 1.0) * glint * 1.15
+           + vec3(0.30, 0.62, 0.76) * rim * 0.32;
+  m.diffuse = col;
   m.specular = 0.0;
   m.alpha = 1.0;
   return m;

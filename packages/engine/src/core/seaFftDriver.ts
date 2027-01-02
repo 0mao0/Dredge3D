@@ -101,7 +101,7 @@ export function attachSeaFft(scene: Cesium.Scene, seconds: () => number = () => 
     }
     const engine = (scene as any)._computeEngine;
     time = seconds();
-    if (!engine || time - lastTime < 1 / 24) return;
+    if (!engine || time - lastTime < 1 / 30) return;
     for (const cmd of commands) engine.execute(cmd);
     lastTime = time;
     stats.updates++;

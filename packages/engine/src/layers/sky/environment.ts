@@ -88,7 +88,7 @@ export function createSkyEnvironment(
   }));
   const off = scene.preRender.addEventListener(() => {
     const now = performance.now(), engine = (scene as any)._computeEngine;
-    if (disposed || !isSeaOn() || !engine || now - lastMs < 1500) return;
+    if (disposed || !isSeaOn() || !engine || now - lastMs < 1000) return;
     for (const cmd of commands) engine.execute(cmd);
     ready = true;
     lastMs = now;
@@ -100,9 +100,9 @@ export function createSkyEnvironment(
     get ready() { return ready && !disposed; },
     up,
     get sunColor() { return sunColor?.(); },
-    /** 跨区重锚后延迟约 180 ms 错峰重烘当地天空环境图，避免与水面网格重建/首波瓦片同帧爆发卡顿。 */
+    /** 跨区重锚后强制下一帧立即重烘当地天空环境图。 */
     invalidate() {
-      lastMs = ready ? performance.now() - 1320 : -Infinity;
+      lastMs = -Infinity;
     },
     /** 只释放自有对象；调用方须先移除水面消费者，再销毁天空。 */
     dispose() {

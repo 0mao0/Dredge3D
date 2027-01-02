@@ -20,14 +20,14 @@
       <p align="center"><sub><b>夕阳余晖与作业船</b>：暖色散射云与海面天空反射</sub></p>
     </td>
     <td width="50%">
-      <img src="docs/images/vessel-waterline.jpg" alt="船舶预设视角近景" width="100%" />
-      <p align="center"><sub><b>船舶预设视角</b>：作业船近景全貌与吃水姿态</sub></p>
+      <img src="docs/images/vessel-waterline.jpg" alt="贴水线近景看船舶细节" width="100%" />
+      <p align="center"><sub><b>贴水线近景</b>：海工着色与船体水线接触细节</sub></p>
     </td>
   </tr>
   <tr>
     <td width="50%">
-      <img src="docs/images/underwater-seabed.jpg" alt="海底预设视角水草鱼群焦散" width="100%" />
-      <p align="center"><sub><b>海底预设视角</b>：本土水草、鱼群、沙面焦散与光柱</sub></p>
+      <img src="docs/images/underwater-seabed.jpg" alt="水下焦散、光柱与本土水草礁石" width="100%" />
+      <p align="center"><sub><b>水下浅海生态</b>：沙面焦散、本土沉水草/礁石与光柱</sub></p>
     </td>
     <td width="50%">
       <img src="docs/images/underwater-snells.jpg" alt="水下仰视斯涅尔窗与云层折射" width="100%" />

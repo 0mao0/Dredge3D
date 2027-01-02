@@ -73,22 +73,20 @@ uniform float u_sediment;
 czm_material czm_getMaterial(czm_materialInput input0) {
   czm_material m = czm_getDefaultMaterial(input0);
   vec2 p = input0.st * ${(HALF * 2).toFixed(1)};
-  // 真实 3D 沙丘法线受光：写入 m.emission 并置 m.diffuse=0，彻底避开 Cesium czm_phong 二次乘暗导致背光面死黑。
+  // 还原真实 3D 沙丘坡面法线受光：阳坡暖亮、阴坡深邃冷青，彻底消除平面贴图平板感。
   vec3 nEC = normalize(input0.normalEC);
   vec3 sunEC = normalize(czm_sunDirectionEC);
   float ndl = max(dot(nEC, sunEC), 0.0);
-  float wrapLit = clamp(dot(nEC, sunEC) * 0.5 + 0.5, 0.0, 1.0);
-  // 沙丘细砂纹 + 少量礁砾坡面斑块，按 u_sediment 适配海边细砂(0)/常规近海(0.5)/崇明泥沙(1)
+  float hemi = 0.5 + 0.5 * clamp(dot(nEC, normalize((czm_view * vec4(0.0, 0.0, 1.0, 0.0)).xyz)), -1.0, 1.0);
+  // 沙丘纹理 + 细碎贝壳/礁砾坡面斑块，按 u_sediment 适配海边细砂(0)/常规近海(0.5)/崇明泥沙(1)
   vec3 alb = uwBedSedimentTyped(p, u_depthBelow, u_sediment);
   float slopeSteep = clamp(1.0 - max(dot(nEC, sunEC * 0.35 + vec3(0.0, 0.0, 0.94)), 0.0), 0.0, 1.0);
-  float rockPatch = smoothstep(0.60, 0.86, sandNoise(p * 0.16) * 0.65 + sandNoise(p * 0.48) * 0.35) * smoothstep(0.06, 0.30, slopeSteep);
-  vec3 rockCol = mix(vec3(0.32, 0.36, 0.34), vec3(0.36, 0.33, 0.25), u_sediment);
-  alb = mix(alb, rockCol, rockPatch * 0.45);
-  // 浅海 360° 水体天光散射基底（背阴坡依然清透青绿而非死黑）+ 暖日光直射（阳坡温暖明亮）
-  vec3 amb = vec3(0.46, 0.62, 0.66) * (0.72 + 0.28 * wrapLit);
-  vec3 direct = vec3(0.76, 0.72, 0.60) * ndl;
-  m.diffuse = vec3(0.0);
-  m.emission = alb * (amb + direct) * u_light;
+  float rockPatch = smoothstep(0.56, 0.84, sandNoise(p * 0.16) * 0.65 + sandNoise(p * 0.48) * 0.35) * smoothstep(0.04, 0.28, slopeSteep);
+  vec3 rockCol = mix(vec3(0.24, 0.26, 0.25), vec3(0.32, 0.30, 0.24), u_sediment);
+  alb = mix(alb, rockCol, rockPatch * 0.58);
+  // 暖日光直射 + 深海冷青天光补光，保留自然冷暖明暗对比
+  vec3 lit = alb * (vec3(0.26, 0.42, 0.52) * (0.55 + 0.45 * hemi) + vec3(1.18, 1.12, 0.98) * ndl * 0.95);
+  m.diffuse = lit * u_light;
   m.specular = 0.0;
   m.alpha = 1.0;
   return m;

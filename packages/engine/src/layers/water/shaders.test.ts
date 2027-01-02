@@ -12,7 +12,6 @@ import { SKY_CONTROLS } from "../../config/skyControls";
 import { COASTAL_SCENE_PRESETS, coastalScenePreset } from "../../config/waterControls";
 import { SAND_GLSL } from "../../core/sandGlsl";
 import { FALLBACK_FLOOR_DEPTH, fallbackSeabedOffset } from "./fallbackFloor";
-import { CAUSTIC_CELLS, CAUSTIC_RES } from "./causticField";
 import { clampUnderwaterAltitude } from "./underwaterCamera";
 import { DEFAULT_MAP_TUNABLES, MAP_PROVIDERS, clampMapTunables } from "../map";
 import { configureWaterFrame, WATER_RECT, WATER_SIZE, waterMeters, waterSagittaLift } from "./mesh";
@@ -310,8 +309,8 @@ describe("ocean solar time, mesh budget and render quality", () => {
     expect(ctrlSrc).toContain('"tyndallStrength"');
   });
 
-  it("renders caustic-driven 20-step underwater light shafts and hollow refractive bubbles", () => {
-    expect(UNDERWATER_SOURCE).toContain("const int STEPS = 20;");
+  it("renders caustic-driven 32-step underwater light shafts and hollow refractive bubbles", () => {
+    expect(UNDERWATER_SOURCE).toContain("const int STEPS = 32;");
     expect(UNDERWATER_SOURCE).toContain("vec3 depthSpec = exp(-UW_K_EXT * u_abs * depthAtP * 0.78);");
     expect(UNDERWATER_SOURCE).toContain("void uwApplyBubblesAndSnow(");
     expect(UNDERWATER_SOURCE).toContain("vec3 tirRim =");
@@ -351,7 +350,7 @@ describe("ocean solar time, mesh budget and render quality", () => {
 
   it("enhances underwater lighting with dual-scale god rays, chromatic caustics, and warm-near/blue-far depth gradient", () => {
     expect(UNDERWATER_SOURCE).toContain("float macroCurtain =");
-    expect(UNDERWATER_SOURCE).toContain("float topGlow = 1.0 + 0.65 * exp(-depthAtP * 0.45);");
+    expect(UNDERWATER_SOURCE).toContain("float topGlow = 1.0 + 1.15 * exp(-depthAtP * 0.48);");
     expect(UNDERWATER_SOURCE).toContain("vec3 uwSeabedCausticsGain(");
     expect(UNDERWATER_SOURCE).toContain("vec3 effectiveExt = kExt * mix(vec3(0.46, 0.78, 0.88), vec3(1.0), smoothstep(2.0, 14.0, rayLen));");
   });
@@ -393,34 +392,5 @@ describe("ocean solar time, mesh budget and render quality", () => {
     expect(clampUnderwaterAltitude(-9.0, 2.25, -5.75, false)).toBeCloseTo(-4.85, 3);
     // 主动上浮破水模式允许越过水面
     expect(clampUnderwaterAltitude(3.5, 2.25, -5.75, true)).toBeCloseTo(3.5, 3);
-  });
-
-  it("keeps full-resolution imagery output while disabling sky stages underwater and budgeting caustic splatting", () => {
-    expect(CAUSTIC_RES).toBe(512);
-    expect(CAUSTIC_CELLS).toBe(192);
-
-    const skySrc = readFileSync(fileURLToPath(new URL("../sky/skySystem.ts", import.meta.url)), "utf8");
-    expect(skySrc).toContain("med: { textureScale: 0.5, steps: 36, lightSteps: 4, primarySteps: 8, atmoScale: 1.0");
-    expect(skySrc).toContain("const fullUnderwater = isUnderwater() > 0.99;");
-    expect(skySrc).toContain("if (composite) composite.enabled = !fullUnderwater;");
-  });
-
-  it("renders un-darkened emission seabed, cross-wave liquid underside, and near-clear volumetric shafts", () => {
-    const floorSrc = readFileSync(fileURLToPath(new URL("./fallbackFloor.ts", import.meta.url)), "utf8");
-    expect(floorSrc).toContain("m.diffuse = vec3(0.0);");
-    expect(floorSrc).toContain("m.emission = alb * (amb + direct) * u_light;");
-
-    expect(UNDERWATER_SOURCE).toContain("vec2 uwLiquidCrossGrad(vec2 pSurf, float t, float tSurf)");
-    expect(UNDERWATER_SOURCE).toContain("float nearClear = smoothstep(1.5, 6.8, h);");
-    expect(UNDERWATER_SOURCE).toContain("float mercurySpec =");
-  });
-
-  it("avoids nested FXC unroll explosion in underwater shader loops", () => {
-    expect(UNDERWATER_SOURCE).toContain("int uwDynCap(int n)");
-    expect(UNDERWATER_SOURCE).toContain("int wetSteps = limit > 0.0 ? uwDynCap(12) : 0;");
-    expect(UNDERWATER_SOURCE).toContain("int biSteps = foundExit ? uwDynCap(4) : 0;");
-    expect(UNDERWATER_SOURCE).toContain("int stepLimit = uwDynCap(STEPS);");
-    expect(UNDERWATER_SOURCE).toContain("int bLayerCount = uwDynCap(3);");
-    expect(UNDERWATER_SOURCE).toContain("float uwSurfaceHeightOnly(vec2 pEnu, float t)");
   });
 });
