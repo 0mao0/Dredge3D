@@ -164,6 +164,8 @@ export function createFallbackFloor(
     material,
     vertexShaderSource: FALLBACK_VERTEX,
     materialSupport: Cesium.MaterialAppearance.MaterialSupport.TEXTURED,
+    // 禁用 Cesium 默认 faceForward：防止相机微仰/仰视时眼空间 normalEC.z<0 触发法线 180° 硬翻转导致海底大片发黑。
+    faceForward: false,
     flat: false,
     translucent: false,
     renderState: { depthTest: { enabled: true }, depthMask: true, cull: { enabled: false } },

@@ -423,4 +423,14 @@ describe("ocean solar time, mesh budget and render quality", () => {
     expect(UNDERWATER_SOURCE).toContain("int bLayerCount = uwDynCap(3);");
     expect(UNDERWATER_SOURCE).toContain("float uwSurfaceHeightOnly(vec2 pEnu, float t)");
   });
+
+  it("disables Cesium faceForward on underwater seabed/ecology and renders chromatic sky-lens underside", () => {
+    const floorSrc = readFileSync(fileURLToPath(new URL("./fallbackFloor.ts", import.meta.url)), "utf8");
+    const ecoSrc = readFileSync(fileURLToPath(new URL("./underwaterEcology.ts", import.meta.url)), "utf8");
+    expect(floorSrc).toContain("faceForward: false,");
+    expect((ecoSrc.match(/faceForward:\s*false,/g) ?? []).length).toBeGreaterThanOrEqual(3);
+    expect(UNDERWATER_SOURCE).toContain("vec2 uwSkyEnvUV(vec3 dir)");
+    expect(UNDERWATER_SOURCE).toContain("float elevGate = smoothstep(0.05, 0.36, rdENU.z);");
+    expect(UNDERWATER_SOURCE).toContain("float lensEdge = smoothstep(0.45, 0.02, max(k, 0.0));");
+  });
 });
