@@ -43,10 +43,11 @@ interface QualityPreset {
  * atmoScale＝散射缓冲倍率：1440p 下 0.5 倍把大气帧时降到 1/4。
  */
 const QUALITY: Record<SkyQuality, QualityPreset> = {
-  // 步数随时间累积下调约 1/3（8 帧≈8 倍有效采样补回噪声），56 步与 96 步实拍无可辨差
-  low: { textureScale: 0.45, steps: 28, lightSteps: 3, primarySteps: 8, atmoScale: 0.4, shadowSteps: 5, shadowScale: 0.2, cloudLightSteps: 0 },
-  med: { textureScale: 0.5, steps: 40, lightSteps: 4, primarySteps: 10, atmoScale: 0.6, shadowSteps: 8, shadowScale: 0.24, cloudLightSteps: 8 },
-  high: { textureScale: 0.6, steps: 64, lightSteps: 8, primarySteps: 12, atmoScale: 0.75, shadowSteps: 12, shadowScale: 0.32, cloudLightSteps: 14 },
+  // 大气阶段直接输出整幅地景与卫片：中/高档必须保持 atmoScale=1.0 原生全分辨率避免卫片像素化，
+  // 改以精炼散射步数（8/10 步）与半分辨率体积云（0.5/0.6）平衡帧率。
+  low: { textureScale: 0.45, steps: 28, lightSteps: 3, primarySteps: 6, atmoScale: 0.75, shadowSteps: 5, shadowScale: 0.2, cloudLightSteps: 0 },
+  med: { textureScale: 0.5, steps: 36, lightSteps: 4, primarySteps: 8, atmoScale: 1.0, shadowSteps: 8, shadowScale: 0.24, cloudLightSteps: 8 },
+  high: { textureScale: 0.6, steps: 56, lightSteps: 8, primarySteps: 10, atmoScale: 1.0, shadowSteps: 12, shadowScale: 0.32, cloudLightSteps: 14 },
 };
 
 export interface SkySystem {
@@ -210,6 +211,11 @@ export function addSkySystem(
 
   function onPreRender(): void {
     frameNo++;
+    // 完全潜入水下时天空/云层全部被水面底面与水体光学遮蔽，直接硬关整条天空后处理链并跳过云累积，
+    // 每帧省下 5 个全屏/半屏 Pass 与 FBO 切换开销；回到水线或水上时立即无感恢复。
+    const fullUnderwater = isUnderwater() > 0.99;
+    if (composite) composite.enabled = !fullUnderwater;
+    if (fullUnderwater) return;
     const carto = viewer.camera.positionCartographic;
     const h = carto.height;
     // 跨区重锚：相机远离当前天空/云层锚点（>120km）且处于低空时，原地切换到当地 ENU 与真太阳时。

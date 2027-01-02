@@ -17,10 +17,10 @@ import * as Cesium from "cesium";
 import { debugHook, debugRelease } from "../../core/debug";
 import { attachCausticWave } from "./causticWave";
 
-/** demo caustic 口径：17m 平铺、256×256 光子单元、768² 输出。 */
+/** 焦散光场口径：17m 平铺、192×192 光子单元（每边 24 格裙边无缝平铺）、512² 输出（降 56% 带宽、肉眼焦散锐度无损）。 */
 export const CAUSTIC_TILE_M = 17;
-export const CAUSTIC_CELLS = 256;
-export const CAUSTIC_RES = 768;
+export const CAUSTIC_CELLS = 192;
+export const CAUSTIC_RES = 512;
 export const CAUSTIC_PHOTONS = CAUSTIC_CELLS * CAUSTIC_CELLS;
 
 /** 调试可调：坡度增益（1=demo 字面量）；fluxScale＝通量归一（demo 场景曝光已含焦散，
@@ -43,8 +43,8 @@ vec2 causticSlope(vec2 uv) {
 }
 void main() {
   int cell = gl_InstanceID;
-  vec2 cellDir = vec2(float(cell % 256), float(cell / 256));
-  vec2 uv = (cellDir + corner - 32.0) / 192.0;
+  vec2 cellDir = vec2(float(cell % 192), float(cell / 192));
+  vec2 uv = (cellDir + corner - 24.0) / 144.0;
   vec2 g = causticSlope(uv) * u_slopeGain;
   vec3 n = normalize(vec3(-g.x, -g.y, 1.0));
   vec3 ray = normalize(vec3(-u_sunENU.x, -u_sunENU.y, -0.49 - u_sunENU.z * 0.5));
@@ -53,7 +53,7 @@ void main() {
   vec2 diff = regular.xy / regular.z - refracted.xy / refracted.z;
   vec2 dest = uv + diff * (6.4 / 17.0);
   float power = clamp(dot(-ray, n) / (-ray.z), 0.21, 1.54);
-  v_source = uv * 768.0;
+  v_source = uv * 512.0;
   v_flux = power * u_fluxScale;
   gl_Position = vec4((dest - 0.5) * vec2(2.0, -2.0), 0.0, 1.0);
 }
@@ -192,7 +192,7 @@ export function attachCausticField(scene: Cesium.Scene, opts: CausticFieldOption
   const off = scene.preRender.addEventListener(() => {
     if (disposed || !opts.getActive() || !wave.ready) return;
     const now = performance.now();
-    if (ready && now - lastTime < 30) return;
+    if (ready && now - lastTime < 50) return;
     lastTime = now;
     clearCommand.framebuffer = framebuffer;
     clearCommand.renderState = clearState;
