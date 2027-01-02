@@ -26,12 +26,12 @@
   </tr>
   <tr>
     <td width="50%">
-      <img src="docs/images/underwater-seabed.jpg" alt="海底预设视角水草鱼群焦散" width="100%" />
-      <p align="center"><sub><b>海底预设视角</b>：本土水草、鱼群、沙面焦散与光柱</sub></p>
+      <img src="docs/images/underwater-lens.jpg" alt="液态水面透镜涟漪与水下光束" width="100%" />
+      <p align="center"><sub><b>液态水面透镜</b>：多向交叉微法线涟漪、体积光柱与气泡</sub></p>
     </td>
     <td width="50%">
-      <img src="docs/images/underwater-snells.jpg" alt="水下仰视斯涅尔窗与云层折射" width="100%" />
-      <p align="center"><sub><b>水下仰视</b>：斯涅尔窗、云层折射与水底光柱</sub></p>
+      <img src="docs/images/underwater-snells.jpg" alt="凸透镜水透镜折射蓝天白云与色散" width="100%" />
+      <p align="center"><sub><b>水透镜仰视（新）</b>：凸透镜折射蓝天白云、边缘微色散与液态波瓣</sub></p>
     </td>
   </tr>
   <tr>
@@ -50,8 +50,8 @@
       <p align="center"><sub><b>真实 3D 地形融合</b>：峡谷山地与动态水系衔接</sub></p>
     </td>
     <td width="50%">
-      <img src="docs/images/daylight-ocean.jpg" alt="日间大气散射与开阔海面" width="100%" />
-      <p align="center"><sub><b>日间开阔海面</b>：Bruneton 大气散射与 FFT 动态海面</sub></p>
+      <img src="docs/images/underwater-seabed.jpg" alt="水下浅海生态水草鱼群焦散" width="100%" />
+      <p align="center"><sub><b>水下浅海生态</b>：茂密本土水草、鱼群与沙面焦散</sub></p>
     </td>
   </tr>
 </table>
@@ -60,7 +60,7 @@
 
 - **大气与天空**：大气散射（Bruneton LUT）、体积云与多次散射近似、环境光映射、丁达尔光（God Rays）、昼夜与夕阳联动。
 - **FFT 动态海面**：频谱驱动海浪、法线烘焙与位移、天空/环境反射、泡沫（风生拉丝泡沫与波峰白冠）、水深与菲涅尔效应、潮位驱动水位。
-- **水下光学与水下生态**：吸收与散射、水体浑浊度、焦散（Caustics）、光柱、水下微粒、斯涅尔窗与全内反射、破水镜头水滴；内置沉水草/礁石/近海鱼群生态（入水可见、水上零额外 Draw Call）与**水下专属相机交互**（入水自动接管环视与漫游、防意外冲出海面，出水自动交还）。
+- **水下光学与水下生态**：吸收与散射、水体浑浊度、焦散（Caustics）、光柱、水下微粒、斯涅尔窗与全内反射、破水镜头水滴；**水透镜凸透镜折射**（实时天空半球环境图采样 + 透镜边缘 RGB 微色散，透出清澈蓝天白云与液态波瓣）与多向交叉液态微法线涟漪；内置沉水草/礁石/近海鱼群生态（入水可见、水上零额外 Draw Call）与**水下专属相机交互**（入水自动接管环视与漫游、防意外冲出海面，出水自动交还）。
 - **海岸泥沙与清水预设**：`COASTAL_SCENE_PRESETS` / `coastalScenePreset` 一键切换「崇明泥沙大浪」与「海南天蓝细砂」风格，联动水色、浪高、水位、水下浑浊度与底质泥沙混合度（`setBedSediment`）。
 - **多源底图与真实地形**：支持 Esri 影像、OpenStreetMap、Carto 暗色、高德影像与自定义 XYZ 模板；支持透明度、亮度、对比度、饱和度、伽马、色相与底色调整；支持 ArcGIS World Elevation 3D 地形。
 - **通用资产图层与浮体交互**：内置 `createAssetLayerFactory` 支持 GLB 模型、3D Tiles 与矢量要素图层；GLB 支持可选 `marine: true` 海工浮体模式（随实时水位浮动、水线白沫、接触阴影与波浪倒影交互）。
