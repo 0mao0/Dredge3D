@@ -84,14 +84,34 @@ export function renderPanel(handle: EngineHandle): void {
       handle.layers.setVisible("map", opts.map);
       refreshAll();
     }
+    const dest = Cesium.Cartesian3.fromDegrees(cam.destination[0], cam.destination[1], targetZ);
+    const orientation = {
+      heading: Cesium.Math.toRadians(cam.heading),
+      pitch: Cesium.Math.toRadians(cam.pitch),
+      roll: Cesium.Math.toRadians(cam.roll),
+    };
+    const curCarto = handle.viewer.camera.positionCartographic;
+    const curH = curCarto ? curCarto.height : 0;
+    const distM = Cesium.Cartesian3.distance(handle.viewer.camera.positionWC, dest);
+    // 跨区域（>50km，如海南/崇明/山区→水下）直达目标，避免抛上近千公里外太空反复拉瓦片与重烘天空。
+    if (isSub && distM > 50000) {
+      handle.viewer.camera.cancelFlight();
+      handle.viewer.camera.setView({ destination: dest, orientation });
+      return;
+    }
+    // 水下机位互切（如海底↔水下）贴水下弧线平移，避免抛上 4km 高空触发天空管线开关与二次卡顿；
+    // 近距海面入水压低抛物线并缩短时长，实现利落入水过渡。
+    const bothSub = isSub && curH < waterZ && rawZ < 0;
+    const maximumHeight = bothSub && distM < 25000
+      ? Math.min(waterZ - 0.5, Math.max(curH, targetZ) + 0.3)
+      : isSub && distM < 15000
+        ? Math.max(curH, targetZ) + 18
+        : undefined;
     handle.viewer.camera.flyTo({
-      destination: Cesium.Cartesian3.fromDegrees(cam.destination[0], cam.destination[1], targetZ),
-      orientation: {
-        heading: Cesium.Math.toRadians(cam.heading),
-        pitch: Cesium.Math.toRadians(cam.pitch),
-        roll: Cesium.Math.toRadians(cam.roll),
-      },
-      duration: opts?.duration ?? 1.6,
+      destination: dest,
+      orientation,
+      duration: isSub ? Math.min(opts?.duration ?? 1.2, 0.9) : (opts?.duration ?? 1.6),
+      ...(maximumHeight !== undefined ? { maximumHeight } : {}),
     });
   };
 

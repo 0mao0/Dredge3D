@@ -201,7 +201,7 @@ export function attachCausticWave(scene: Cesium.Scene, opts: CausticWaveOptions)
     if (!engine) return;
     time = opts.seconds();
     if (time < lastTime) lastTime = -Infinity;
-    if (ready && time - lastTime < 1 / 30) return;
+    if (ready && time - lastTime < 1 / 20) return;
     for (const cmd of commands) engine.execute(cmd);
     outputs[0].generateMipmap();
     outputs[1].generateMipmap();
