@@ -44,8 +44,9 @@ jobs:
         run: |
           VER="${{ github.event_name == 'push' && github.ref_name || inputs.version }}"
           VER="${VER#v}"
-          if [ -n "$VER" ]; then
-            echo "Publishing version: $VER"
+          CUR=$(node -p "require('./packages/engine/package.json').version")
+          if [ -n "$VER" ] && [ "$VER" != "$CUR" ]; then
+            echo "Updating version: $CUR -> $VER"
             npm version "$VER" --workspace @dredge3d/engine --no-git-tag-version
           else
             echo "Using package.json version: $(node -p "require('./packages/engine/package.json').version")"
