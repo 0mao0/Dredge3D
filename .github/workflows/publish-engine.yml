@@ -1,0 +1,62 @@
+name: Publish Engine to npm (OIDC)
+
+# 两种触发方式：
+#   1) 本地/网页手动触发 workflow_dispatch（推荐：由 npm run publish:engine 自动触发）
+#   2) 推送 v* 版本标签触发（如 git tag v0.1.6 后 push 标签）
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "要发布的版本号（如 0.1.5；留空则使用 package.json 当前版本）"
+        required: false
+        default: ""
+      ref:
+        description: "要发布的 main 分支 commit SHA 或 ref"
+        required: false
+        default: "main"
+  push:
+    tags:
+      - "v*"
+
+permissions:
+  contents: read
+  id-token: write
+
+jobs:
+  publish:
+    # 必须与 npm 包设置里 Environment name 留空保持一致：这里不写 environment 字段
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event_name == 'workflow_dispatch' && inputs.ref || github.ref }}
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "24.x"
+        # 注意：不设置 registry-url，避免生成含占位 _authToken 的 .npmrc 干扰 OIDC 交换
+
+      - name: Ensure npm CLI supports Trusted Publishing (>=11.5.1)
+        run: npm install -g npm@latest
+
+      - name: Apply target version if provided
+        shell: bash
+        run: |
+          VER="${{ github.event_name == 'push' && github.ref_name || inputs.version }}"
+          VER="${VER#v}"
+          if [ -n "$VER" ]; then
+            echo "Publishing version: $VER"
+            npm version "$VER" --workspace @dredge3d/engine --no-git-tag-version
+          else
+            echo "Using package.json version: $(node -p "require('./packages/engine/package.json').version")"
+          fi
+
+      - name: Install dependencies
+        run: npm install --no-audit --no-fund
+
+      - name: Run gate (typecheck + dep-scan + test + build)
+        run: npm run gate
+
+      - name: Publish to npm via Trusted Publishing (OIDC)
+        # 不传 NODE_AUTH_TOKEN / --otp：npm CLI 自动通过 GitHub OIDC 换取短时发布凭证
+        run: npm publish --workspace @dredge3d/engine --access public --registry=https://registry.npmjs.org
